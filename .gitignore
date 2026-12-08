@@ -1,0 +1,11 @@
+*.dSYM/
+driver/tests/snparse_test
+driver/tests/snparse_fuzz
+driver/tests/snparse_libfuzzer
+x64/
+ARM64/
+*.obj
+*.pdb
+*.sys
+*.cer
+*.pfx
