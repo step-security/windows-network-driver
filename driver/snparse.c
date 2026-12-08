@@ -1,0 +1,525 @@
+/*
+ * snparse.c - bounded parsers for the StepSecurity WFP callout driver.
+ * See snparse.h. No allocation, no C runtime, no reads outside the buffer.
+ */
+#include "snparse.h"
+
+#define SN_TLS_MAX_RECORD 16384u
+
+static sn_u8 sn_lower(sn_u8 c) {
+    return (c >= 'A' && c <= 'Z') ? (sn_u8)(c + ('a' - 'A')) : c;
+}
+
+static int sn_is_digit(sn_u8 c) { return c >= '0' && c <= '9'; }
+
+static int sn_host_char(sn_u8 c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || sn_is_digit(c) || c == '-' || c == '.' ||
+           c == '_' || c == ':';
+}
+
+static int sn_ieq(const sn_u8 *a, const char *b, sn_size n) {
+    for (sn_size i = 0; i < n; i++) {
+        if (b[i] == 0 || sn_lower(a[i]) != sn_lower((sn_u8)b[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static sn_size sn_strlen(const char *s) {
+    sn_size n = 0;
+    while (s[n] != 0) {
+        n++;
+    }
+    return n;
+}
+
+void sn_normalize_name(const char *src, sn_size srclen, char dst[SN_MAX_NAME + 1]) {
+    sn_size n = srclen;
+    if (n > 0 && src[n - 1] == '.') {
+        n--;
+    }
+    if (n > SN_MAX_NAME) {
+        n = SN_MAX_NAME;
+    }
+    for (sn_size i = 0; i < n; i++) {
+        dst[i] = (char)sn_lower((sn_u8)src[i]);
+    }
+    dst[n] = 0;
+}
+
+int sn_name_matches(const char *pattern, const char *name) {
+    sn_size pl = sn_strlen(pattern);
+    sn_size nl = sn_strlen(name);
+    if (pl > 0 && pattern[pl - 1] == '.') {
+        pl--;
+    }
+    if (nl > 0 && name[nl - 1] == '.') {
+        nl--;
+    }
+    if (pl == 0 || nl == 0) {
+        return 0;
+    }
+    if (pl >= 2 && pattern[0] == '*' && pattern[1] == '.') {
+        /* "*.example.com": the name must end with ".example.com" and have at
+         * least one character in front of that dot. */
+        sn_size sl = pl - 1; /* ".example.com" */
+        if (nl <= sl) {
+            return 0;
+        }
+        return sn_ieq((const sn_u8 *)name + (nl - sl), pattern + 1, sl);
+    }
+    if (pl != nl) {
+        return 0;
+    }
+    return sn_ieq((const sn_u8 *)name, pattern, nl);
+}
+
+/* ------------------------------------------------------------------ TLS -- */
+
+static sn_u32 sn_be16(const sn_u8 *p) { return ((sn_u32)p[0] << 8) | p[1]; }
+static sn_u32 sn_be24(const sn_u8 *p) { return ((sn_u32)p[0] << 16) | ((sn_u32)p[1] << 8) | p[2]; }
+
+sn_result sn_parse_tls_sni(const sn_u8 *buf, sn_size len, char name[SN_MAX_NAME + 1], sn_size *need) {
+    name[0] = 0;
+    *need = 0;
+    if (len == 0) {
+        *need = 5;
+        return SN_NEED_MORE;
+    }
+    if (buf[0] != 0x16) { /* handshake record */
+        return SN_NOT_MATCH;
+    }
+    if (len >= 2 && buf[1] != 0x03) {
+        return SN_NOT_MATCH;
+    }
+    if (len < 5) {
+        *need = 5;
+        return SN_NEED_MORE;
+    }
+    sn_u32 rlen = sn_be16(buf + 3);
+    if (rlen < 4 || rlen > SN_TLS_MAX_RECORD) {
+        return SN_MALFORMED;
+    }
+    if (len < 5 + (sn_size)rlen) {
+        *need = 5 + (sn_size)rlen;
+        return SN_NEED_MORE;
+    }
+    const sn_u8 *p = buf + 5;
+    const sn_u8 *rend = p + rlen;
+    if (p[0] != 0x01) { /* ClientHello */
+        return SN_MALFORMED;
+    }
+    sn_u32 hlen = sn_be24(p + 1);
+    p += 4;
+    if ((sn_size)hlen > (sn_size)(rend - p)) {
+        /* ClientHello split across several TLS records. Not reassembled here:
+         * report "no visible name" and let the address rule decide. */
+        return SN_OK;
+    }
+    const sn_u8 *end = p + hlen;
+
+    /* legacy_version(2) + random(32) */
+    if (end - p < 34) {
+        return SN_MALFORMED;
+    }
+    p += 34;
+    /* session_id */
+    if (end - p < 1) {
+        return SN_MALFORMED;
+    }
+    sn_u32 n = p[0];
+    p += 1;
+    if (n > 32 || (sn_size)(end - p) < n) {
+        return SN_MALFORMED;
+    }
+    p += n;
+    /* cipher_suites */
+    if (end - p < 2) {
+        return SN_MALFORMED;
+    }
+    n = sn_be16(p);
+    p += 2;
+    if ((sn_size)(end - p) < n) {
+        return SN_MALFORMED;
+    }
+    p += n;
+    /* compression_methods */
+    if (end - p < 1) {
+        return SN_MALFORMED;
+    }
+    n = p[0];
+    p += 1;
+    if ((sn_size)(end - p) < n) {
+        return SN_MALFORMED;
+    }
+    p += n;
+    if (p == end) {
+        return SN_OK; /* no extensions, no SNI */
+    }
+    if (end - p < 2) {
+        return SN_MALFORMED;
+    }
+    n = sn_be16(p);
+    p += 2;
+    if ((sn_size)(end - p) < n) {
+        return SN_MALFORMED;
+    }
+    const sn_u8 *xend = p + n;
+    int seen_sni = 0;
+    while (p < xend) {
+        if (xend - p < 4) {
+            return SN_MALFORMED;
+        }
+        sn_u32 etype = sn_be16(p);
+        sn_u32 elen = sn_be16(p + 2);
+        p += 4;
+        if ((sn_size)(xend - p) < elen) {
+            return SN_MALFORMED;
+        }
+        if (etype == 0) { /* server_name */
+            if (seen_sni) {
+                return SN_MALFORMED; /* duplicate extension */
+            }
+            seen_sni = 1;
+            const sn_u8 *q = p;
+            const sn_u8 *qend = p + elen;
+            if (qend - q < 2) {
+                return SN_MALFORMED;
+            }
+            sn_u32 listlen = sn_be16(q);
+            q += 2;
+            if ((sn_size)(qend - q) != listlen) {
+                return SN_MALFORMED;
+            }
+            while (q < qend) {
+                if (qend - q < 3) {
+                    return SN_MALFORMED;
+                }
+                sn_u8 ntype = q[0];
+                sn_u32 nlen = sn_be16(q + 1);
+                q += 3;
+                if ((sn_size)(qend - q) < nlen) {
+                    return SN_MALFORMED;
+                }
+                if (ntype == 0) { /* host_name */
+                    if (name[0] != 0 || nlen == 0 || nlen > SN_MAX_NAME + 1) {
+                        return SN_MALFORMED;
+                    }
+                    for (sn_u32 i = 0; i < nlen; i++) {
+                        if (!sn_host_char(q[i]) || q[i] == ':') {
+                            return SN_MALFORMED;
+                        }
+                    }
+                    sn_normalize_name((const char *)q, nlen, name);
+                    if (name[0] == 0) {
+                        return SN_MALFORMED;
+                    }
+                }
+                q += nlen;
+            }
+        }
+        p += elen;
+    }
+    return SN_OK;
+}
+
+/* ----------------------------------------------------------------- HTTP -- */
+
+/* Finds "\r\n\r\n"; returns the length up to and including it, or 0. */
+static sn_size sn_find_header_end(const sn_u8 *buf, sn_size len) {
+    for (sn_size i = 3; i < len; i++) {
+        if (buf[i] == '\n' && buf[i - 1] == '\r' && buf[i - 2] == '\n' && buf[i - 3] == '\r') {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+static int sn_parse_port(const sn_u8 *p, sn_size n, sn_u16 *port) {
+    if (n == 0 || n > 5) {
+        return 0;
+    }
+    sn_u32 v = 0;
+    for (sn_size i = 0; i < n; i++) {
+        if (!sn_is_digit(p[i])) {
+            return 0;
+        }
+        v = v * 10 + (sn_u32)(p[i] - '0');
+    }
+    if (v == 0 || v > 65535) {
+        return 0;
+    }
+    *port = (sn_u16)v;
+    return 1;
+}
+
+/*
+ * authority = host [":" port] | "[" v6 "]" [":" port]. No userinfo.
+ * require_port: CONNECT needs an explicit port.
+ */
+static int sn_parse_authority(const sn_u8 *p, sn_size n, int require_port, char host[SN_MAX_NAME + 1],
+                              sn_u16 *port) {
+    *port = 0;
+    host[0] = 0;
+    if (n == 0) {
+        return 0;
+    }
+    const sn_u8 *h = p;
+    sn_size hl;
+    const sn_u8 *rest;
+    sn_size restl;
+    if (p[0] == '[') {
+        sn_size i = 1;
+        while (i < n && p[i] != ']') {
+            i++;
+        }
+        if (i >= n) {
+            return 0;
+        }
+        h = p + 1;
+        hl = i - 1;
+        rest = p + i + 1;
+        restl = n - i - 1;
+        for (sn_size k = 0; k < hl; k++) {
+            sn_u8 c = h[k];
+            if (!(sn_is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.')) {
+                return 0;
+            }
+        }
+    } else {
+        sn_size i = 0;
+        while (i < n && p[i] != ':') {
+            i++;
+        }
+        hl = i;
+        rest = p + i;
+        restl = n - i;
+        for (sn_size k = 0; k < hl; k++) {
+            if (!sn_host_char(h[k]) || h[k] == ':') {
+                return 0;
+            }
+        }
+    }
+    if (hl == 0 || hl > SN_MAX_NAME + 1) {
+        return 0;
+    }
+    if (restl > 0) {
+        if (rest[0] != ':' || !sn_parse_port(rest + 1, restl - 1, port)) {
+            return 0;
+        }
+    } else if (require_port) {
+        return 0;
+    }
+    sn_normalize_name((const char *)h, hl, host);
+    return host[0] != 0;
+}
+
+static const char sn_h2_preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+sn_result sn_parse_http_request(const sn_u8 *buf, sn_size len, sn_size max_header, sn_http_request *req) {
+    sn_size i;
+    req->kind = SN_HTTP_OTHER;
+    req->host[0] = 0;
+    req->port = 0;
+    req->has_host = 0;
+    req->header_len = 0;
+    req->content_length = 0;
+    req->chunked = 0;
+    req->http2_preface = 0;
+
+    if (len == 0) {
+        return SN_NEED_MORE;
+    }
+    /* method token: 1..16 upper-case letters then a space */
+    for (i = 0; i < len && i <= 16; i++) {
+        if (buf[i] == ' ') {
+            break;
+        }
+        if (buf[i] < 'A' || buf[i] > 'Z') {
+            return SN_NOT_MATCH;
+        }
+    }
+    if (i == 0 || i > 16) {
+        return SN_NOT_MATCH;
+    }
+    if (i == len) {
+        return SN_NEED_MORE;
+    }
+    sn_size mlen = i;
+
+    if (mlen == 3 && sn_ieq(buf, "PRI", 3)) {
+        sn_size pl = sizeof(sn_h2_preface) - 1;
+        sn_size cmp = len < pl ? len : pl;
+        for (sn_size k = 0; k < cmp; k++) {
+            if (buf[k] != (sn_u8)sn_h2_preface[k]) {
+                return SN_MALFORMED;
+            }
+        }
+        if (len < pl) {
+            return SN_NEED_MORE;
+        }
+        req->http2_preface = 1;
+        req->header_len = pl;
+        return SN_OK;
+    }
+
+    sn_size scan = len < max_header ? len : max_header;
+    sn_size hend = sn_find_header_end(buf, scan);
+    if (hend == 0) {
+        return len >= max_header ? SN_MALFORMED : SN_NEED_MORE;
+    }
+    req->header_len = hend;
+
+    /* request line */
+    sn_size le = 0;
+    while (le + 1 < hend && !(buf[le] == '\r' && buf[le + 1] == '\n')) {
+        if (buf[le] == '\n' || buf[le] == 0) {
+            return SN_MALFORMED; /* bare LF / NUL */
+        }
+        le++;
+    }
+    sn_size t0 = mlen + 1;
+    sn_size t1 = t0;
+    while (t1 < le && buf[t1] != ' ') {
+        t1++;
+    }
+    if (t1 == t0 || t1 >= le) {
+        return SN_MALFORMED;
+    }
+    /* version */
+    if (le - (t1 + 1) != 8 || !sn_ieq(buf + t1 + 1, "HTTP/1.", 7) || !sn_is_digit(buf[t1 + 8])) {
+        return SN_MALFORMED;
+    }
+    const sn_u8 *target = buf + t0;
+    sn_size tl = t1 - t0;
+    for (sn_size k = 0; k < tl; k++) {
+        if (target[k] <= 0x20 || target[k] >= 0x7f) {
+            return SN_MALFORMED;
+        }
+    }
+
+    if (mlen == 7 && sn_ieq(buf, "CONNECT", 7)) {
+        req->kind = SN_HTTP_CONNECT;
+        if (!sn_parse_authority(target, tl, 1, req->host, &req->port)) {
+            return SN_MALFORMED;
+        }
+        req->has_host = 1;
+    } else if (target[0] == '/') {
+        req->kind = SN_HTTP_ORIGIN;
+    } else if ((tl > 7 && sn_ieq(target, "http://", 7)) || (tl > 8 && sn_ieq(target, "https://", 8))) {
+        sn_size s = sn_ieq(target, "http://", 7) ? 7 : 8;
+        sn_size e = s;
+        while (e < tl && target[e] != '/' && target[e] != '?' && target[e] != '#') {
+            if (target[e] == '@') {
+                return SN_MALFORMED; /* userinfo */
+            }
+            e++;
+        }
+        req->kind = SN_HTTP_ABSOLUTE;
+        if (!sn_parse_authority(target + s, e - s, 0, req->host, &req->port)) {
+            return SN_MALFORMED;
+        }
+        req->has_host = 1;
+    } else {
+        req->kind = SN_HTTP_OTHER;
+    }
+
+    /* header fields */
+    int seen_host = 0, seen_cl = 0, seen_te = 0;
+    sn_size p = le + 2;
+    while (p + 1 < hend) {
+        sn_size e = p;
+        while (e + 1 < hend && !(buf[e] == '\r' && buf[e + 1] == '\n')) {
+            if (buf[e] == '\n' || buf[e] == 0) {
+                return SN_MALFORMED;
+            }
+            e++;
+        }
+        if (e == p) {
+            break; /* blank line */
+        }
+        if (buf[p] == ' ' || buf[p] == '\t') {
+            return SN_MALFORMED; /* obsolete line folding */
+        }
+        sn_size c = p;
+        while (c < e && buf[c] != ':') {
+            if (buf[c] == ' ' || buf[c] == '\t') {
+                return SN_MALFORMED; /* whitespace before colon */
+            }
+            c++;
+        }
+        if (c == e || c == p) {
+            return SN_MALFORMED;
+        }
+        sn_size nl = c - p;
+        sn_size v = c + 1;
+        while (v < e && (buf[v] == ' ' || buf[v] == '\t')) {
+            v++;
+        }
+        sn_size ve = e;
+        while (ve > v && (buf[ve - 1] == ' ' || buf[ve - 1] == '\t')) {
+            ve--;
+        }
+        if (nl == 4 && sn_ieq(buf + p, "host", 4)) {
+            if (seen_host) {
+                return SN_MALFORMED;
+            }
+            seen_host = 1;
+            if (req->kind == SN_HTTP_ORIGIN) {
+                if (!sn_parse_authority(buf + v, ve - v, 0, req->host, &req->port)) {
+                    return SN_MALFORMED;
+                }
+                req->has_host = 1;
+            }
+        } else if (nl == 14 && sn_ieq(buf + p, "content-length", 14)) {
+            if (seen_cl || ve == v || ve - v > 18) {
+                return SN_MALFORMED;
+            }
+            seen_cl = 1;
+            sn_u64 cl = 0;
+            for (sn_size k = v; k < ve; k++) {
+                if (!sn_is_digit(buf[k])) {
+                    return SN_MALFORMED;
+                }
+                cl = cl * 10 + (sn_u64)(buf[k] - '0');
+            }
+            req->content_length = cl;
+        } else if (nl == 17 && sn_ieq(buf + p, "transfer-encoding", 17)) {
+            seen_te = 1;
+            for (sn_size k = v; k + 7 <= ve; k++) {
+                if (sn_ieq(buf + k, "chunked", 7)) {
+                    req->chunked = 1;
+                }
+            }
+            if (!req->chunked) {
+                return SN_MALFORMED; /* other codings: body length unknown */
+            }
+        }
+        p = e + 2;
+    }
+    if (seen_cl && seen_te) {
+        return SN_MALFORMED; /* request smuggling shape */
+    }
+    return SN_OK;
+}
+
+sn_result sn_parse_http_status(const sn_u8 *buf, sn_size len, int *status) {
+    static const char pfx[] = "HTTP/1.";
+    *status = 0;
+    sn_size cmp = len < 7 ? len : 7;
+    for (sn_size i = 0; i < cmp; i++) {
+        if (buf[i] != (sn_u8)pfx[i]) {
+            return SN_NOT_MATCH;
+        }
+    }
+    if (len < 12) {
+        return SN_NEED_MORE;
+    }
+    if (!sn_is_digit(buf[7]) || buf[8] != ' ' || !sn_is_digit(buf[9]) || !sn_is_digit(buf[10]) ||
+        !sn_is_digit(buf[11])) {
+        return SN_MALFORMED;
+    }
+    *status = (buf[9] - '0') * 100 + (buf[10] - '0') * 10 + (buf[11] - '0');
+    return SN_OK;
+}

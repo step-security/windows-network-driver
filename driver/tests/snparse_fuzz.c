@@ -1,0 +1,117 @@
+/*
+ * Fuzz harness for snparse.c.
+ *
+ * With libFuzzer (clang -fsanitize=fuzzer) LLVMFuzzerTestOneInput is the
+ * entry point. Without it, -DSN_STANDALONE_FUZZ builds a small mutation loop
+ * so the harness also runs where libFuzzer is not available (Apple clang,
+ * MSVC). Both run under AddressSanitizer/UBSan in CI.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../snparse.h"
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    char name[SN_MAX_NAME + 1];
+    size_t need;
+    sn_http_request req;
+    int status;
+
+    /* Copy into an exact-size heap buffer so ASan catches any over-read. */
+    uint8_t *buf = (uint8_t *)malloc(size ? size : 1);
+    if (!buf) {
+        return 0;
+    }
+    memcpy(buf, data, size);
+
+    sn_result r = sn_parse_tls_sni(buf, size, name, &need);
+    if (r == SN_OK && strlen(name) > SN_MAX_NAME) {
+        abort();
+    }
+    r = sn_parse_http_request(buf, size, 8192, &req);
+    if (r == SN_OK) {
+        if (strlen(req.host) > SN_MAX_NAME || req.header_len > size) {
+            abort();
+        }
+        (void)sn_name_matches("*.example.com", req.host);
+    }
+    (void)sn_parse_http_status(buf, size, &status);
+
+    if (size > 1) {
+        /* split the input in two NUL-terminated strings for the name matcher */
+        size_t half = size / 2;
+        char a[300], b[300];
+        size_t al = half < 299 ? half : 299, bl = (size - half) < 299 ? (size - half) : 299;
+        memcpy(a, buf, al);
+        a[al] = 0;
+        memcpy(b, buf + half, bl);
+        b[bl] = 0;
+        (void)sn_name_matches(a, b);
+    }
+    free(buf);
+    return 0;
+}
+
+#ifdef SN_STANDALONE_FUZZ
+static const char *seeds[] = {
+    "CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n",
+    "GET http://pypi.org/simple/ HTTP/1.1\r\nHost: pypi.org\r\n\r\n",
+    "POST /x HTTP/1.1\r\nHost: a.example\r\nContent-Length: 4\r\n\r\nabcd",
+    "HTTP/1.1 200 Connection established\r\n\r\n",
+    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+};
+
+int main(int argc, char **argv) {
+    unsigned long iters = argc > 1 ? strtoul(argv[1], NULL, 10) : 2000000UL;
+    unsigned int seed = argc > 2 ? (unsigned int)strtoul(argv[2], NULL, 10) : 1234u;
+    srand(seed);
+    uint8_t buf[2048];
+    /* a TLS hello seed */
+    static const uint8_t hello_hdr[] = {0x16, 0x03, 0x01, 0x00, 0x40, 0x01, 0x00, 0x00, 0x3c, 0x03, 0x03};
+    for (unsigned long i = 0; i < iters; i++) {
+        size_t n;
+        int pick = rand() % 7;
+        if (pick < 5) {
+            n = strlen(seeds[pick]);
+            memcpy(buf, seeds[pick], n);
+        } else if (pick == 5) {
+            n = sizeof(hello_hdr) + 64;
+            memcpy(buf, hello_hdr, sizeof(hello_hdr));
+            for (size_t k = sizeof(hello_hdr); k < n; k++) {
+                buf[k] = (uint8_t)rand();
+            }
+        } else {
+            n = (size_t)(rand() % (int)sizeof(buf));
+            for (size_t k = 0; k < n; k++) {
+                buf[k] = (uint8_t)rand();
+            }
+        }
+        int muts = rand() % 8;
+        for (int m = 0; m < muts && n > 0; m++) {
+            size_t at = (size_t)rand() % n;
+            switch (rand() % 4) {
+            case 0:
+                buf[at] = (uint8_t)rand();
+                break;
+            case 1:
+                buf[at] ^= (uint8_t)(1u << (rand() % 8));
+                break;
+            case 2:
+                n = at; /* truncate */
+                break;
+            default:
+                if (n + 1 < sizeof(buf)) {
+                    memmove(buf + at + 1, buf + at, n - at);
+                    buf[at] = (uint8_t)"\r\n: @[]."[rand() % 8];
+                    n++;
+                }
+            }
+        }
+        LLVMFuzzerTestOneInput(buf, n);
+    }
+    printf("snparse fuzz: %lu iterations, no crash\n", iters);
+    return 0;
+}
+#endif

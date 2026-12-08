@@ -1,0 +1,162 @@
+//go:build windows
+
+// stepnetctl is a small test tool for stepnet.sys: load the driver, push a
+// policy and print events. It is used for lab validation, not shipped.
+//
+//	stepnetctl load C:\stepnet\stepnet.sys
+//	stepnetctl watch -mode allowlist -allow 10.0.0.0/8 -name github.com -name *.github.com -check-names -proxy 10.0.1.5:3128
+//	stepnetctl stats | reset | unload
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"net/netip"
+	"os"
+	"os/signal"
+	"strings"
+	"time"
+
+	"github.com/step-security/windows-network-driver/stepnet"
+)
+
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ",") }
+func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+
+func die(err error) {
+	fmt.Fprintln(os.Stderr, err)
+	os.Exit(1)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		die(fmt.Errorf("usage: stepnetctl load <sys> | unload | watch [flags] | stats | reset"))
+	}
+	switch os.Args[1] {
+	case "load":
+		if len(os.Args) < 3 {
+			die(fmt.Errorf("usage: stepnetctl load <path to stepnet.sys>"))
+		}
+		if err := stepnet.Load(os.Args[2]); err != nil {
+			die(err)
+		}
+		fmt.Println("loaded")
+	case "unload":
+		if err := stepnet.Unload(); err != nil {
+			die(err)
+		}
+		fmt.Println("unloaded")
+	case "stats", "reset":
+		c, err := stepnet.Open()
+		if err != nil {
+			die(err)
+		}
+		defer c.Close()
+		if os.Args[1] == "reset" {
+			if err := c.Reset(); err != nil {
+				die(err)
+			}
+		}
+		s, err := c.Stats()
+		if err != nil {
+			die(err)
+		}
+		fmt.Printf("%+v\n", s)
+	case "watch":
+		watch(os.Args[2:])
+	default:
+		die(fmt.Errorf("unknown command %q", os.Args[1]))
+	}
+}
+
+func watch(args []string) {
+	fs := flag.NewFlagSet("watch", flag.ExitOnError)
+	mode := fs.String("mode", "observe", "observe | allowlist | denylist")
+	checkNames := fs.Bool("check-names", false, "allowlist: check SNI / Host on 443/80")
+	lease := fs.Duration("lease", 15*time.Second, "lease (0 = none)")
+	var allow, block, names, proxies multi
+	fs.Var(&allow, "allow", "allow prefix[:port] (repeatable), e.g. 10.0.0.0/8 or 1.2.3.4/32:443")
+	fs.Var(&block, "block", "block prefix[:port] (repeatable)")
+	fs.Var(&names, "name", "allowed host name (repeatable), e.g. github.com or *.github.com")
+	fs.Var(&proxies, "proxy", "explicit proxy ip:port (repeatable)")
+	_ = fs.Parse(args)
+
+	c, err := stepnet.Open()
+	if err != nil {
+		die(err)
+	}
+	defer c.Close()
+	if err := c.Reset(); err != nil {
+		die(err)
+	}
+	m := map[string]stepnet.Mode{"observe": stepnet.ModeObserve, "allowlist": stepnet.ModeAllowlist, "denylist": stepnet.ModeDenylist}[*mode]
+	var rules []stepnet.Rule
+	parse := func(list []string, blockRule bool) {
+		for _, s := range list {
+			var port uint16
+			if i := strings.LastIndex(s, ":"); i > strings.LastIndex(s, "/") && strings.Contains(s, "/") {
+				fmt.Sscanf(s[i+1:], "%d", &port)
+				s = s[:i]
+			}
+			p, err := netip.ParsePrefix(s)
+			if err != nil {
+				die(err)
+			}
+			rules = append(rules, stepnet.Rule{Prefix: p, Port: port, Block: blockRule})
+		}
+	}
+	parse(allow, false)
+	parse(block, true)
+	if len(rules) > 0 {
+		if err := c.AddRules(rules...); err != nil {
+			die(err)
+		}
+	}
+	var ns []stepnet.Name
+	for _, n := range names {
+		ns = append(ns, stepnet.Name{Name: n})
+	}
+	if err := c.SetNames(ns); err != nil {
+		die(err)
+	}
+	var ps []netip.AddrPort
+	for _, p := range proxies {
+		ap, err := netip.ParseAddrPort(p)
+		if err != nil {
+			die(err)
+		}
+		ps = append(ps, ap)
+	}
+	if err := c.SetProxies(ps); err != nil {
+		die(err)
+	}
+	var flags uint32
+	if *checkNames {
+		flags |= stepnet.FlagCheckNames
+	}
+	if err := c.SetConfig(stepnet.Config{Mode: m, Flags: flags, Lease: *lease, AgentPID: uint32(os.Getpid())}); err != nil {
+		die(err)
+	}
+	fmt.Printf("watching (mode=%s rules=%d names=%d proxies=%d); Ctrl+C resets the driver\n", *mode, len(rules), len(ns), len(ps))
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	c.Run(ctx, 2*time.Second, 100*time.Millisecond, func(evs []stepnet.Event) {
+		for _, e := range evs {
+			verdict := "allow"
+			if e.Blocked {
+				verdict = "BLOCK"
+			}
+			if e.Type == stepnet.EventConnect {
+				fmt.Printf("%s #%d connect %-5s pid=%d %s proto=%d reason=%d %s\n", e.Time.Format(time.RFC3339Nano), e.Seq, verdict, e.PID, e.Remote, e.Protocol, e.Reason, e.Process())
+			} else {
+				fmt.Printf("%s #%d name    %-5s pid=%d %s kind=%d target=%s:%d reason=%d %s\n", e.Time.Format(time.RFC3339Nano), e.Seq, verdict, e.PID, e.Remote, e.NameKind, e.Name, e.TargetPort, e.Reason, e.Process())
+			}
+		}
+	}, func(err error) { fmt.Fprintln(os.Stderr, err) })
+	_ = c.Reset()
+	fmt.Println("reset")
+}

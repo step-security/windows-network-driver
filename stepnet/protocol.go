@@ -1,0 +1,358 @@
+// Package stepnet is the user-mode client for stepnet.sys, the StepSecurity
+// WFP callout driver. It is shared by agent-windows (Harden-Runner) and the
+// on-device firewall.
+//
+// protocol.go mirrors driver/stepnet_shared.h byte for byte. It builds on every
+// OS so the encoding can be unit tested anywhere; the device calls live in
+// client_windows.go.
+package stepnet
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"net/netip"
+	"strings"
+	"time"
+	"unicode/utf16"
+)
+
+// ProtocolVersion must equal STEPNET_PROTOCOL_VERSION in stepnet_shared.h.
+const ProtocolVersion = 1
+
+// DevicePath is the user-mode path of the driver's control device.
+const DevicePath = `\\.\StepNet`
+
+const deviceType = 0x8053
+
+func ctlCode(fn uint32) uint32 { return deviceType<<16 | (0x800+fn)<<2 } // METHOD_BUFFERED, FILE_ANY_ACCESS
+
+var (
+	ioctlGetVersion = ctlCode(0)
+	ioctlSetConfig  = ctlCode(1)
+	ioctlReset      = ctlCode(2)
+	ioctlAddRules   = ctlCode(3)
+	ioctlSetNames   = ctlCode(4)
+	ioctlSetProxies = ctlCode(5)
+	ioctlHeartbeat  = ctlCode(6)
+	ioctlReadEvents = ctlCode(7)
+	ioctlGetStats   = ctlCode(8)
+)
+
+// Mode is the driver's enforcement mode.
+type Mode uint32
+
+const (
+	ModeObserve   Mode = 0 // report only
+	ModeAllowlist Mode = 1 // block unless allowed (block mode)
+	ModeDenylist  Mode = 2 // allow unless blocked
+)
+
+// Config flags.
+const (
+	FlagCheckNames uint32 = 0x1 // allowlist: check TLS SNI / HTTP Host on 443/80
+)
+
+const (
+	familyV4 = 2
+	familyV6 = 23
+
+	ruleAllow = 1
+	ruleBlock = 2
+
+	MaxRules   = 16384
+	MaxNames   = 4096
+	MaxProxies = 16
+	nameLen    = 256
+	pathChars  = 128
+)
+
+// Event types, verdicts, reasons and name kinds (see stepnet_shared.h).
+const (
+	EventConnect = 1
+	EventName    = 2
+
+	VerdictAllowed = 0
+	VerdictBlocked = 1
+
+	ReasonNone         = 0
+	ReasonAllowRule    = 1
+	ReasonNoRule       = 2
+	ReasonBlockRule    = 3
+	ReasonNameDenied   = 4
+	ReasonUnsupported  = 5
+	ReasonProxy        = 6
+	ReasonLeaseExpired = 7
+	ReasonNameAllowed  = 8
+
+	NameNone          = 0
+	NameTLSSNI        = 1
+	NameHTTPHost      = 2
+	NameProxyConnect  = 3
+	NameProxyAbsolute = 4
+	NameProxyOpaque   = 5
+)
+
+// Config is STEPNET_CONFIG.
+type Config struct {
+	Mode     Mode
+	Flags    uint32
+	Lease    time.Duration // 0 = no lease
+	AgentPID uint32
+}
+
+type wireConfig struct {
+	Version  uint32
+	Mode     uint32
+	Flags    uint32
+	LeaseMs  uint32
+	AgentPid uint64
+}
+
+// Rule is one address rule (STEPNET_RULE).
+type Rule struct {
+	Prefix   netip.Prefix // a host is /32 or /128
+	Port     uint16       // 0 = any
+	Protocol uint8        // 6 TCP, 17 UDP, 0 = any
+	Block    bool         // false = allow
+}
+
+type wireRule struct {
+	Family    uint16
+	PrefixLen uint8
+	Action    uint8
+	Port      uint16
+	Protocol  uint16
+	Addr      [16]byte
+}
+
+// Name is one allowed host name (STEPNET_NAME): "example.com" or "*.example.com".
+type Name struct {
+	Name string
+	Port uint16 // 0 = any
+}
+
+type wireName struct {
+	Port uint16
+	Len  uint16
+	Name [nameLen]byte
+}
+
+type wireProxy struct {
+	Family uint16
+	Port   uint16
+	Addr   [16]byte
+}
+
+type wireEvent struct {
+	Type       uint16
+	Verdict    uint16
+	Reason     uint32
+	Pid        uint64
+	Time       int64
+	Family     uint16
+	Protocol   uint16
+	RemotePort uint16
+	LocalPort  uint16
+	RemoteAddr [16]byte
+	TargetPort uint16
+	NameKind   uint16
+	Seq        uint32
+	Name       [nameLen]byte
+	Path       [pathChars]uint16
+}
+
+// Stats is STEPNET_STATS.
+type Stats struct {
+	Connects       uint64
+	Blocks         uint64
+	NameEvents     uint64
+	EventsDropped  uint64
+	LeaseExpiries  uint64
+	FlowsInspected uint64
+	Mode           uint32
+	LeaseExpired   uint32
+}
+
+// Event is one decoded STEPNET_EVENT.
+type Event struct {
+	Type       uint16
+	Blocked    bool
+	Reason     uint32
+	PID        uint32
+	Time       time.Time
+	Protocol   uint8
+	Remote     netip.AddrPort // socket peer (the proxy for proxied requests)
+	LocalPort  uint16
+	TargetPort uint16 // name events: port of the named target
+	NameKind   uint16
+	Name       string // SNI / Host / proxy target ("" for connect events)
+	Path       string // tail of the process image path
+	Seq        uint32
+}
+
+var (
+	sizeConfig = binary.Size(wireConfig{})
+	sizeRule   = binary.Size(wireRule{})
+	sizeName   = binary.Size(wireName{})
+	sizeProxy  = binary.Size(wireProxy{})
+	sizeEvent  = binary.Size(wireEvent{})
+	sizeStats  = binary.Size(Stats{})
+)
+
+func encode(v any) []byte {
+	var b bytes.Buffer
+	_ = binary.Write(&b, binary.LittleEndian, v)
+	return b.Bytes()
+}
+
+func encodeConfig(c Config) []byte {
+	return encode(wireConfig{
+		Version:  ProtocolVersion,
+		Mode:     uint32(c.Mode),
+		Flags:    c.Flags,
+		LeaseMs:  uint32(c.Lease / time.Millisecond),
+		AgentPid: uint64(c.AgentPID),
+	})
+}
+
+func encodeRules(rules []Rule) ([]byte, error) {
+	out := make([]wireRule, 0, len(rules))
+	for _, r := range rules {
+		if !r.Prefix.IsValid() {
+			return nil, fmt.Errorf("stepnet: invalid prefix in rule %+v", r)
+		}
+		p := r.Prefix.Masked()
+		a := p.Addr().Unmap()
+		w := wireRule{PrefixLen: uint8(p.Bits()), Port: r.Port, Protocol: uint16(r.Protocol), Action: ruleAllow}
+		if r.Block {
+			w.Action = ruleBlock
+		}
+		if a.Is4() {
+			w.Family = familyV4
+			if p.Addr().Is4In6() {
+				bits := p.Bits() - 96
+				if bits < 0 {
+					bits = 0
+				}
+				w.PrefixLen = uint8(bits)
+			}
+			v := a.As4()
+			copy(w.Addr[:], v[:])
+		} else {
+			w.Family = familyV6
+			v := a.As16()
+			copy(w.Addr[:], v[:])
+		}
+		out = append(out, w)
+	}
+	return encode(out), nil
+}
+
+// NormalizeName lower-cases a host name and strips one trailing dot.
+func NormalizeName(s string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+}
+
+func encodeNames(names []Name) ([]byte, error) {
+	if len(names) > MaxNames {
+		return nil, fmt.Errorf("stepnet: %d names, max %d", len(names), MaxNames)
+	}
+	out := make([]wireName, 0, len(names))
+	for _, n := range names {
+		s := NormalizeName(n.Name)
+		if s == "" || len(s) >= nameLen {
+			return nil, fmt.Errorf("stepnet: bad name %q", n.Name)
+		}
+		w := wireName{Port: n.Port, Len: uint16(len(s))}
+		copy(w.Name[:], s)
+		out = append(out, w)
+	}
+	return encode(out), nil
+}
+
+func encodeProxies(proxies []netip.AddrPort) ([]byte, error) {
+	if len(proxies) > MaxProxies {
+		return nil, fmt.Errorf("stepnet: %d proxies, max %d", len(proxies), MaxProxies)
+	}
+	out := make([]wireProxy, 0, len(proxies))
+	for _, p := range proxies {
+		a := p.Addr().Unmap()
+		w := wireProxy{Port: p.Port()}
+		if a.Is4() {
+			w.Family = familyV4
+			v := a.As4()
+			copy(w.Addr[:], v[:])
+		} else {
+			w.Family = familyV6
+			v := a.As16()
+			copy(w.Addr[:], v[:])
+		}
+		out = append(out, w)
+	}
+	return encode(out), nil
+}
+
+// FILETIME epoch (1601) to Unix epoch, in 100 ns units.
+const filetimeUnixOffset = 116444736000000000
+
+func cString(b []byte) string {
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		b = b[:i]
+	}
+	return string(b)
+}
+
+func decodeEvents(b []byte) []Event {
+	n := len(b) / sizeEvent
+	events := make([]Event, 0, n)
+	for i := 0; i < n; i++ {
+		var w wireEvent
+		if err := binary.Read(bytes.NewReader(b[i*sizeEvent:(i+1)*sizeEvent]), binary.LittleEndian, &w); err != nil {
+			break
+		}
+		var addr netip.Addr
+		if w.Family == familyV4 {
+			addr = netip.AddrFrom4([4]byte(w.RemoteAddr[:4]))
+		} else {
+			addr = netip.AddrFrom16(w.RemoteAddr)
+		}
+		path := w.Path[:]
+		for j, c := range path {
+			if c == 0 {
+				path = path[:j]
+				break
+			}
+		}
+		events = append(events, Event{
+			Type:       w.Type,
+			Blocked:    w.Verdict == VerdictBlocked,
+			Reason:     w.Reason,
+			PID:        uint32(w.Pid),
+			Time:       time.Unix(0, (w.Time-filetimeUnixOffset)*100).UTC(),
+			Protocol:   uint8(w.Protocol),
+			Remote:     netip.AddrPortFrom(addr, w.RemotePort),
+			LocalPort:  w.LocalPort,
+			TargetPort: w.TargetPort,
+			NameKind:   w.NameKind,
+			Name:       cString(w.Name[:]),
+			Path:       string(utf16.Decode(path)),
+			Seq:        w.Seq,
+		})
+	}
+	return events
+}
+
+// Process returns the executable file name from Path ("" if unknown).
+func (e Event) Process() string {
+	p := e.Path
+	if i := strings.LastIndexAny(p, `\/`); i >= 0 {
+		p = p[i+1:]
+	}
+	return p
+}
+
+// ViaProxy reports whether the event is a request read from a proxy connection.
+func (e Event) ViaProxy() bool {
+	return e.NameKind == NameProxyConnect || e.NameKind == NameProxyAbsolute || e.NameKind == NameProxyOpaque
+}

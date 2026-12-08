@@ -1,0 +1,54 @@
+;
+; stepnet.inf - StepSecurity WFP callout driver (non-PnP).
+; Install:   the agent creates the service (sc create stepnet type= kernel) and starts it.
+; This INF exists for driver signing submission (attestation / HLK) and manual installs.
+;
+[Version]
+Signature   = "$Windows NT$"
+Class       = WFPCALLOUTS
+ClassGuid   = {57465043-616C-6C6F-7574-5F636C617373}
+Provider    = %StepSecurity%
+CatalogFile = stepnet.cat
+DriverVer   = 12/08/2026,0.1.0.0
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+stepnet.sys = 1,,
+
+[DestinationDirs]
+StepNet.DriverFiles = 13
+
+[DefaultInstall.NTAMD64]
+OptionDesc = %ServiceDesc%
+CopyFiles  = StepNet.DriverFiles
+
+[DefaultInstall.NTARM64]
+OptionDesc = %ServiceDesc%
+CopyFiles  = StepNet.DriverFiles
+
+[DefaultInstall.NTAMD64.Services]
+AddService = %ServiceName%,,StepNet.Service
+
+[DefaultInstall.NTARM64.Services]
+AddService = %ServiceName%,,StepNet.Service
+
+[StepNet.DriverFiles]
+stepnet.sys,,,0x00000040
+
+[StepNet.Service]
+DisplayName    = %ServiceName%
+Description    = %ServiceDesc%
+ServiceBinary  = %13%\stepnet.sys
+ServiceType    = 1  ; SERVICE_KERNEL_DRIVER
+StartType      = 3  ; SERVICE_DEMAND_START
+ErrorControl   = 1  ; SERVICE_ERROR_NORMAL
+Dependencies   = BFE
+
+[Strings]
+StepSecurity = "StepSecurity"
+DiskName     = "StepSecurity Network Driver Disk"
+ServiceDesc  = "StepSecurity network observation and enforcement driver"
+ServiceName  = "stepnet"
