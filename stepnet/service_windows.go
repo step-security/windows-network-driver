@@ -5,6 +5,7 @@ package stepnet
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -38,11 +39,17 @@ func Load(sysPath string) error {
 		}
 	} else {
 		cfg, err := s.Config()
-		if err == nil && cfg.BinaryPathName != sysPath {
-			cfg.BinaryPathName = sysPath
-			if err := s.UpdateConfig(cfg); err != nil {
+		if err == nil && !samePath(cfg.BinaryPathName, sysPath) {
+			// Change only the binary path: mgr.UpdateConfig also writes fields
+			// (description, delayed start) that kernel driver services reject.
+			p, perr := windows.UTF16PtrFromString(sysPath)
+			if perr == nil {
+				perr = windows.ChangeServiceConfig(s.Handle, windows.SERVICE_NO_CHANGE, windows.SERVICE_NO_CHANGE,
+					windows.SERVICE_NO_CHANGE, p, nil, nil, nil, nil, nil, nil)
+			}
+			if perr != nil {
 				s.Close()
-				return fmt.Errorf("stepnet: update service path: %w", err)
+				return fmt.Errorf("stepnet: update service path: %w", perr)
 			}
 		}
 	}
@@ -63,6 +70,16 @@ func Load(sysPath string) error {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("stepnet: driver did not reach running state")
+}
+
+// samePath compares service image paths; the SCM stores kernel driver paths
+// as \??\C:\... or \SystemRoot\....
+func samePath(a, b string) bool {
+	trim := func(s string) string {
+		s = strings.TrimPrefix(s, `\??\`)
+		return strings.ToLower(strings.Trim(s, `"`))
+	}
+	return trim(a) == trim(b)
 }
 
 // Unload stops the driver. WFP objects go away with it.
