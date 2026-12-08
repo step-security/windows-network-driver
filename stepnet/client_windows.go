@@ -162,27 +162,39 @@ func (c *Client) Stats() (Stats, error) {
 }
 
 // Run renews the lease every heartbeat interval and delivers events to fn
-// until ctx ends. Errors from a single poll are passed to onErr (may be nil).
+// until ctx ends. Heartbeats run on their own goroutine so a slow fn can never
+// let the lease expire. Each poll drains at most maxBatchesPerPoll batches.
+// Errors are passed to onErr (may be nil).
 func (c *Client) Run(ctx context.Context, heartbeat, poll time.Duration, fn func([]Event), onErr func(error)) {
-	hb := time.NewTicker(heartbeat)
-	defer hb.Stop()
+	report := func(err error) {
+		if err != nil && onErr != nil {
+			onErr(err)
+		}
+	}
+	go func() {
+		t := time.NewTicker(heartbeat)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				report(c.Heartbeat())
+			}
+		}
+	}()
+	const maxBatchesPerPoll = 8
 	pt := time.NewTicker(poll)
 	defer pt.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-hb.C:
-			if err := c.Heartbeat(); err != nil && onErr != nil {
-				onErr(err)
-			}
 		case <-pt.C:
-			for {
+			for i := 0; i < maxBatchesPerPoll; i++ {
 				evs, err := c.ReadEvents()
 				if err != nil {
-					if onErr != nil {
-						onErr(err)
-					}
+					report(err)
 					break
 				}
 				if len(evs) > 0 {

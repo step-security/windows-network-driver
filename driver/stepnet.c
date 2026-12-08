@@ -339,8 +339,9 @@ static void NTAPI SnClassifyConnect(const FWPS_INCOMING_VALUES0 *inFixed, const 
     UNREFERENCED_PARAMETER(filter);
     UNREFERENCED_PARAMETER(flowContext);
 
-    if (!(out->rights & FWPS_RIGHT_ACTION_WRITE)) {
-        return;
+    BOOLEAN canWrite = (out->rights & FWPS_RIGHT_ACTION_WRITE) != 0;
+    if (!canWrite && out->actionType == FWP_ACTION_BLOCK) {
+        return; /* already hard-blocked by a higher-priority filter */
     }
     BOOLEAN v6 = inFixed->layerId == FWPS_LAYER_ALE_AUTH_CONNECT_V6;
     UINT16 family = v6 ? STEPNET_FAMILY_V6 : STEPNET_FAMILY_V4;
@@ -398,9 +399,12 @@ static void NTAPI SnClassifyConnect(const FWPS_INCOMING_VALUES0 *inFixed, const 
     }
     ExReleaseSpinLockShared(&gPolicyLock, irql);
 
-    out->actionType = block ? FWP_ACTION_BLOCK : FWP_ACTION_PERMIT;
     if (block) {
+        /* also vetoes a hard permit from another provider (rights already cleared) */
+        out->actionType = FWP_ACTION_BLOCK;
         out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+    } else if (canWrite) {
+        out->actionType = FWP_ACTION_PERMIT;
     }
 
     if (isAgent || (condFlags & FWP_CONDITION_FLAG_IS_REAUTHORIZE)) {
@@ -516,16 +520,19 @@ static void NTAPI SnClassifyFlow(const FWPS_INCOMING_VALUES0 *inFixed, const FWP
     RtlCopyMemory(f->RemoteAddr, addr, 16);
     SnCopyPath(f->Path, app);
 
+    /* Association happens under gFlowLock so the unload sweep (which sets
+     * gUnloading under the same lock) sees every associated flow. */
     KLOCK_QUEUE_HANDLE lh;
+    NTSTATUS st = STATUS_SHUTDOWN_IN_PROGRESS;
     KeAcquireInStackQueuedSpinLock(&gFlowLock, &lh);
-    InsertTailList(&gFlows, &f->Link);
+    if (!gUnloading) {
+        st = FwpsFlowAssociateContext0(f->FlowId, f->LayerId, f->CalloutId, (UINT64)(ULONG_PTR)f);
+        if (NT_SUCCESS(st)) {
+            InsertTailList(&gFlows, &f->Link);
+        }
+    }
     KeReleaseInStackQueuedSpinLock(&lh);
-
-    NTSTATUS st = FwpsFlowAssociateContext0(f->FlowId, f->LayerId, f->CalloutId, (UINT64)(ULONG_PTR)f);
     if (!NT_SUCCESS(st)) {
-        KeAcquireInStackQueuedSpinLock(&gFlowLock, &lh);
-        RemoveEntryList(&f->Link);
-        KeReleaseInStackQueuedSpinLock(&lh);
         InterlockedDecrement(&gFlowCount);
         SnFlowDeref(f);
         return;
@@ -665,7 +672,7 @@ static void SnHandleRequest(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STRE
             }
             return;
         }
-    } else if (tport == 0) {
+    } else {
         tport = f->RemotePort;
     }
 
@@ -754,9 +761,6 @@ static void NTAPI SnClassifyStream(const FWPS_INCOMING_VALUES0 *inFixed, const F
         out->actionType = FWP_ACTION_PERMIT;
         return;
     }
-    if (!(out->rights & FWPS_RIGHT_ACTION_WRITE)) {
-        return;
-    }
     FWPS_STREAM_DATA0 *sd = io->streamData;
     SIZE_T len = sd->dataLength;
     io->countBytesRequired = 0;
@@ -767,13 +771,11 @@ static void NTAPI SnClassifyStream(const FWPS_INCOMING_VALUES0 *inFixed, const F
     }
     SnFlowRef(f);
 
-    const UINT32 endFlags = FWPS_STREAM_FLAG_SEND_DISCONNECT | FWPS_STREAM_FLAG_RECEIVE_DISCONNECT |
-                            FWPS_STREAM_FLAG_SEND_ABORT | FWPS_STREAM_FLAG_RECEIVE_ABORT;
     if (f->State == SN_ST_DONE) {
         SnAllowConnection(io, out, f);
         goto done;
     }
-    if (len == 0 || (sd->flags & endFlags)) {
+    if (len == 0) {
         SnPermitBytes(io, out, len);
         goto done;
     }
@@ -979,18 +981,28 @@ static NTSTATUS SnRegisterWfp(void) {
     return st;
 }
 
-/* Removes every flow context, then unregisters the callouts. Called with the
- * engine already closed, so no new flows get contexts. */
-static void SnUnregisterWfp(void) {
+/*
+ * Teardown, in the order Microsoft requires:
+ *  1. stop new associations (gUnloading under gFlowLock);
+ *  2. remove every flow context and wait until every flowDeleteFn ran, so no
+ *     stream is left waiting for data (NEED_MORE_DATA) on our callout;
+ *  3. only then delete the filters (close the dynamic session);
+ *  4. unregister callouts, retrying until it succeeds.
+ * DriverUnload cannot fail, so the waits are unbounded: returning early would
+ * leave WFP calling into freed memory.
+ */
+static void SnSweepFlows(void) {
     LARGE_INTEGER wait;
     wait.QuadPart = -10 * 1000 * 10; /* 10 ms */
-    for (int round = 0; round < 500; round++) {
+    for (;;) {
         UINT64 ids[64];
         UINT16 layers[64];
         UINT32 callouts[64];
+        SN_FLOW *flows[64];
         int n = 0;
         KLOCK_QUEUE_HANDLE lh;
         KeAcquireInStackQueuedSpinLock(&gFlowLock, &lh);
+        InterlockedExchange(&gUnloading, 1);
         for (PLIST_ENTRY e = gFlows.Flink; e != &gFlows && n < 64; e = e->Flink) {
             SN_FLOW *f = CONTAINING_RECORD(e, SN_FLOW, Link);
             if (f->Removing) {
@@ -1000,29 +1012,42 @@ static void SnUnregisterWfp(void) {
             ids[n] = f->FlowId;
             layers[n] = f->LayerId;
             callouts[n] = f->CalloutId;
+            flows[n] = f;
             n++;
         }
         BOOLEAN empty = IsListEmpty(&gFlows);
         KeReleaseInStackQueuedSpinLock(&lh);
-        for (int i = 0; i < n; i++) {
-            FwpsFlowRemoveContext0(ids[i], layers[i], callouts[i]); /* calls SnFlowDelete (maybe later) */
-        }
         if (empty) {
-            break;
+            return;
+        }
+        for (int i = 0; i < n; i++) {
+            /* SUCCESS or PENDING: flowDeleteFn runs (now or later) and unlinks the
+             * flow. Any other status: the flow is already being deleted by WFP,
+             * which also ends in flowDeleteFn. Either way we wait for the list. */
+            NTSTATUS st = FwpsFlowRemoveContext0(ids[i], layers[i], callouts[i]);
+            UNREFERENCED_PARAMETER(st);
+            UNREFERENCED_PARAMETER(flows[i]);
         }
         if (n == 0) {
-            KeDelayExecutionThread(KernelMode, FALSE, &wait); /* pending async deletes */
+            KeDelayExecutionThread(KernelMode, FALSE, &wait);
         }
     }
+}
+
+static void SnUnregisterCallouts(void) {
+    LARGE_INTEGER wait;
+    wait.QuadPart = -10 * 1000 * 10; /* 10 ms */
     for (int i = 5; i >= 0; i--) {
         if (!gCalloutRegistered[i]) {
             continue;
         }
-        for (int tries = 0; tries < 500; tries++) {
+        for (;;) {
             NTSTATUS st = FwpsCalloutUnregisterById0(gCalloutIds[i]);
-            if (st != STATUS_DEVICE_BUSY) {
+            if (NT_SUCCESS(st) || st == STATUS_FWP_CALLOUT_NOT_FOUND) {
                 break;
             }
+            /* STATUS_DEVICE_BUSY: a flow still holds a context; sweep again */
+            SnSweepFlows();
             KeDelayExecutionThread(KernelMode, FALSE, &wait);
         }
         gCalloutRegistered[i] = FALSE;
@@ -1212,12 +1237,12 @@ static void SnFreeGlobals(void) {
 DRIVER_UNLOAD SnUnload;
 void SnUnload(PDRIVER_OBJECT drv) {
     UNREFERENCED_PARAMETER(drv);
-    InterlockedExchange(&gUnloading, 1);
+    SnSweepFlows();
     if (gEngine) {
         FwpmEngineClose0(gEngine); /* dynamic session: our filters/callouts/sublayer go away */
         gEngine = NULL;
     }
-    SnUnregisterWfp();
+    SnUnregisterCallouts();
     UNICODE_STRING link = RTL_CONSTANT_STRING(STEPNET_DOS_DEVICE_NAME);
     IoDeleteSymbolicLink(&link);
     if (gDevice) {

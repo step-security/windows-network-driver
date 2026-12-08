@@ -39,7 +39,16 @@ func Load(sysPath string) error {
 		}
 	} else {
 		cfg, err := s.Config()
-		if err == nil && !samePath(cfg.BinaryPathName, sysPath) {
+		if err != nil {
+			s.Close()
+			return fmt.Errorf("stepnet: query service config: %w", err)
+		}
+		if !samePath(cfg.BinaryPathName, sysPath) {
+			// A running driver keeps its old image until restarted: stop it first.
+			if err := stopAndWait(s); err != nil {
+				s.Close()
+				return err
+			}
 			// Change only the binary path: mgr.UpdateConfig also writes fields
 			// (description, delayed start) that kernel driver services reject.
 			p, perr := windows.UTF16PtrFromString(sysPath)
@@ -94,8 +103,22 @@ func Unload() error {
 		return nil
 	}
 	defer s.Close()
+	return stopAndWait(s)
+}
+
+func stopAndWait(s *mgr.Service) error {
 	if _, err := s.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
 		return fmt.Errorf("stepnet: stop driver: %w", err)
 	}
-	return nil
+	for i := 0; i < 100; i++ {
+		st, err := s.Query()
+		if err != nil {
+			return fmt.Errorf("stepnet: query driver: %w", err)
+		}
+		if st.State == svc.Stopped {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("stepnet: driver did not stop")
 }

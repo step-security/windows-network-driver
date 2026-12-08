@@ -331,6 +331,24 @@ sn_result sn_parse_http_request(const sn_u8 *buf, sn_size len, sn_size max_heade
     if (len == 0) {
         return SN_NEED_MORE;
     }
+    /* RFC 9112 2.2: servers ignore at least one empty line before a request. */
+    sn_size skip = 0;
+    while (skip < len && (buf[skip] == '\r' || buf[skip] == '\n')) {
+        if (skip >= 8) {
+            return SN_MALFORMED;
+        }
+        skip++;
+    }
+    if (skip > 0) {
+        if (skip == len) {
+            return SN_NEED_MORE;
+        }
+        sn_result r = sn_parse_http_request(buf + skip, len - skip, max_header > skip ? max_header - skip : 0, req);
+        if (r == SN_OK) {
+            req->header_len += skip;
+        }
+        return r == SN_NOT_MATCH ? SN_MALFORMED : r;
+    }
     /* method token: 1..16 upper-case letters then a space */
     for (i = 0; i < len && i <= 16; i++) {
         if (buf[i] == ' ') {
@@ -405,7 +423,7 @@ sn_result sn_parse_http_request(const sn_u8 *buf, sn_size len, sn_size max_heade
             return SN_MALFORMED;
         }
         req->has_host = 1;
-    } else if (target[0] == '/') {
+    } else if (target[0] == '/' || (tl == 1 && target[0] == '*')) {
         req->kind = SN_HTTP_ORIGIN;
     } else if ((tl > 7 && sn_ieq(target, "http://", 7)) || (tl > 8 && sn_ieq(target, "https://", 8))) {
         sn_size s = sn_ieq(target, "http://", 7) ? 7 : 8;
@@ -420,9 +438,12 @@ sn_result sn_parse_http_request(const sn_u8 *buf, sn_size len, sn_size max_heade
         if (!sn_parse_authority(target + s, e - s, 0, req->host, &req->port)) {
             return SN_MALFORMED;
         }
+        if (req->port == 0) {
+            req->port = s == 8 ? 443 : 80; /* scheme default */
+        }
         req->has_host = 1;
     } else {
-        req->kind = SN_HTTP_OTHER;
+        return SN_MALFORMED; /* authority-form without CONNECT, or garbage */
     }
 
     /* header fields */

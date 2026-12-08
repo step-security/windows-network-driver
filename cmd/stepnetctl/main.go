@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"time"
 
@@ -89,16 +90,20 @@ func watch(args []string) {
 		die(err)
 	}
 	defer c.Close()
-	if err := c.Reset(); err != nil {
-		die(err)
+	m, ok := map[string]stepnet.Mode{"observe": stepnet.ModeObserve, "allowlist": stepnet.ModeAllowlist, "denylist": stepnet.ModeDenylist}[*mode]
+	if !ok {
+		die(fmt.Errorf("unknown -mode %q", *mode))
 	}
-	m := map[string]stepnet.Mode{"observe": stepnet.ModeObserve, "allowlist": stepnet.ModeAllowlist, "denylist": stepnet.ModeDenylist}[*mode]
 	var rules []stepnet.Rule
 	parse := func(list []string, blockRule bool) {
 		for _, s := range list {
 			var port uint16
 			if i := strings.LastIndex(s, ":"); i > strings.LastIndex(s, "/") && strings.Contains(s, "/") {
-				fmt.Sscanf(s[i+1:], "%d", &port)
+				v, err := strconv.ParseUint(s[i+1:], 10, 16)
+				if err != nil || v == 0 {
+					die(fmt.Errorf("bad port in %q", s))
+				}
+				port = uint16(v)
 				s = s[:i]
 			}
 			p, err := netip.ParsePrefix(s)
@@ -110,6 +115,17 @@ func watch(args []string) {
 	}
 	parse(allow, false)
 	parse(block, true)
+	var ps []netip.AddrPort
+	for _, p := range proxies {
+		ap, err := netip.ParseAddrPort(p)
+		if err != nil {
+			die(err)
+		}
+		ps = append(ps, ap)
+	}
+	if err := c.Reset(); err != nil {
+		die(err)
+	}
 	if len(rules) > 0 {
 		if err := c.AddRules(rules...); err != nil {
 			die(err)
@@ -121,14 +137,6 @@ func watch(args []string) {
 	}
 	if err := c.SetNames(ns); err != nil {
 		die(err)
-	}
-	var ps []netip.AddrPort
-	for _, p := range proxies {
-		ap, err := netip.ParseAddrPort(p)
-		if err != nil {
-			die(err)
-		}
-		ps = append(ps, ap)
 	}
 	if err := c.SetProxies(ps); err != nil {
 		die(err)

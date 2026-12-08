@@ -128,7 +128,16 @@ static void test_http(void) {
     CHECK(req("CONNECT user@evil.com:443 HTTP/1.1\r\n\r\n", &r) == SN_MALFORMED);
 
     CHECK(req("GET http://pypi.org/simple/ HTTP/1.1\r\nHost: other.example\r\n\r\n", &r) == SN_OK);
-    CHECK(r.kind == SN_HTTP_ABSOLUTE && strcmp(r.host, "pypi.org") == 0 && r.port == 0);
+    CHECK(r.kind == SN_HTTP_ABSOLUTE && strcmp(r.host, "pypi.org") == 0 && r.port == 80);
+    CHECK(req("GET https://allowed.example/x HTTP/1.1\r\n\r\n", &r) == SN_OK && r.port == 443);
+    /* review findings: leading empty line, asterisk-form, authority-form without CONNECT */
+    CHECK(req("\r\nGET / HTTP/1.1\r\nHost: denied.example\r\n\r\n", &r) == SN_OK);
+    CHECK(r.has_host && strcmp(r.host, "denied.example") == 0 && r.header_len == 42);
+    CHECK(req("\r\n", &r) == SN_NEED_MORE);
+    CHECK(req("\r\n\x16\x03", &r) == SN_MALFORMED);
+    CHECK(req("OPTIONS * HTTP/1.1\r\nHost: denied.example\r\n\r\n", &r) == SN_OK);
+    CHECK(r.kind == SN_HTTP_ORIGIN && r.has_host && strcmp(r.host, "denied.example") == 0);
+    CHECK(req("GET example.com:80 HTTP/1.1\r\n\r\n", &r) == SN_MALFORMED);
 
     CHECK(req("GET http://user:pw@evil.com/ HTTP/1.1\r\n\r\n", &r) == SN_MALFORMED);
 
