@@ -31,6 +31,11 @@
     <IntDir>$(SolutionDir)build\obj\$(Platform)\$(Configuration)\</IntDir>
     <EnableInf2cat>false</EnableInf2cat>
   </PropertyGroup>
+  <!-- WDK 10.0.26100 ApiValidator runs an x86 helper that cannot open ARM64 images (exit 193).
+       x64 keeps the check; the ARM64 binary uses the same source and API set. -->
+  <PropertyGroup Condition="'$(Platform)'=='ARM64'">
+    <ApiValidator_Enable>false</ApiValidator_Enable>
+  </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
       <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(DDK_INC_PATH)</AdditionalIncludeDirectories>
