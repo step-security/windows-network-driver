@@ -11,7 +11,7 @@
 #ifndef STEPNET_SHARED_H
 #define STEPNET_SHARED_H
 
-#define STEPNET_PROTOCOL_VERSION 1
+#define STEPNET_PROTOCOL_VERSION 2
 
 #define STEPNET_NT_DEVICE_NAME L"\\Device\\StepNet"
 #define STEPNET_DOS_DEVICE_NAME L"\\DosDevices\\StepNet"
@@ -36,13 +36,18 @@
 #define STEPNET_MODE_DENYLIST 2  /* allow unless a block rule matches */
 
 /* STEPNET_CONFIG.Flags */
-#define STEPNET_FLAG_CHECK_NAMES 0x1 /* allowlist: verify TLS SNI / HTTP Host on 443/80 against names */
+#define STEPNET_FLAG_CHECK_NAMES 0x1 /* read TLS SNI / HTTP Host on 443/80: enforced in allowlist, reported in observe */
 
 #define STEPNET_FAMILY_V4 2   /* AF_INET */
 #define STEPNET_FAMILY_V6 23  /* AF_INET6 */
 
 #define STEPNET_RULE_ALLOW 1
 #define STEPNET_RULE_BLOCK 2
+
+/* STEPNET_RULE.Flags */
+#define STEPNET_RULE_FLAG_IP_ONLY 0x1 /* explicit IP/CIDR rule: no name needed. Without it (an address
+                                         learned by resolving an allowed name) 443/80 flows must carry
+                                         an allowed name when CHECK_NAMES is on. */
 
 #define STEPNET_MAX_RULES 16384
 #define STEPNET_MAX_NAMES 4096
@@ -65,7 +70,8 @@ typedef struct _STEPNET_RULE {
     UINT8 PrefixLen;  /* 32 / 128 for a host, less for a range */
     UINT8 Action;     /* STEPNET_RULE_* */
     UINT16 Port;      /* remote port, 0 = any */
-    UINT16 Protocol;  /* 6 TCP, 17 UDP, 0 = any */
+    UINT8 Protocol;   /* 6 TCP, 17 UDP, 0 = any */
+    UINT8 Flags;      /* STEPNET_RULE_FLAG_* */
     UINT8 Addr[16];
 } STEPNET_RULE;       /* 24 bytes */
 
@@ -99,6 +105,8 @@ typedef struct _STEPNET_PROXY {
 #define STEPNET_REASON_PROXY 6          /* connection to a configured proxy; requests checked in the stream */
 #define STEPNET_REASON_LEASE_EXPIRED 7  /* client stopped renewing; enforcement paused */
 #define STEPNET_REASON_NAME_ALLOWED 8
+#define STEPNET_REASON_CAPACITY 9       /* inspection needed but no capacity / memory */
+#define STEPNET_REASON_NO_NAME 10       /* inspected flow carried no readable name */
 
 /* STEPNET_EVENT.NameKind */
 #define STEPNET_NAME_NONE 0

@@ -40,7 +40,8 @@
 #define SN_TAG 'tNtS'
 #define SN_MAX_INSPECT 16384u     /* bytes of a request / hello we will look at */
 #define SN_MAX_EVENTS 2048u       /* ring size */
-#define SN_MAX_TRACKED_FLOWS 8192 /* flows with a context at the same time */
+#define SN_MAX_TRACKED_FLOWS 8192 /* new flows needing inspection are refused at ALE beyond this */
+#define SN_FLOW_HEADROOM 512      /* flow-established may exceed it by this (ALE/established race) */
 
 #ifndef RPC_C_AUTHN_WINNT
 #define RPC_C_AUTHN_WINNT 10
@@ -82,7 +83,10 @@ typedef struct _SN_FLOW {
     UINT16 RemotePort;
     UINT16 LocalPort;
     UINT8 RemoteAddr[16];
-    UINT64 SkipBytes; /* request body bytes still to pass before the next request */
+    UINT64 SkipBytes; /* Content-Length body bytes still to pass before the next request */
+    BOOLEAN InChunked; /* passing a chunked body */
+    BOOLEAN SawNonConnect; /* proxy: a non-CONNECT request was sent on this connection */
+    sn_chunk_state Chunk;
     WCHAR Path[STEPNET_PATH_CHARS];
     UINT8 *Buf; /* SN_MAX_INSPECT bytes, allocated on first use */
 } SN_FLOW;
@@ -192,9 +196,12 @@ static BOOLEAN SnIsProxyLocked(UINT16 family, const UINT8 *addr, UINT16 port) {
 }
 
 /* Returns the first matching rule action for (addr, port, proto) or 0. Block rules win. */
-static UINT8 SnMatchRulesLocked(UINT16 family, const UINT8 *addr, UINT16 port, UINT8 proto) {
+/* First match semantics: any block rule wins; else allow if an allow rule
+ * matches. *ipOnly = a matching allow rule is an explicit IP-only rule. */
+static UINT8 SnMatchRulesLocked(UINT16 family, const UINT8 *addr, UINT16 port, UINT8 proto, BOOLEAN *ipOnly) {
     UINT8 result = 0;
     UINT32 maxBits = family == STEPNET_FAMILY_V4 ? 32 : 128;
+    *ipOnly = FALSE;
     for (ULONG i = 0; i < gRuleCount; i++) {
         const STEPNET_RULE *r = &gRules[i];
         if (r->Family != family) {
@@ -210,9 +217,13 @@ static UINT8 SnMatchRulesLocked(UINT16 family, const UINT8 *addr, UINT16 port, U
             continue;
         }
         if (r->Action == STEPNET_RULE_BLOCK) {
+            *ipOnly = FALSE;
             return STEPNET_RULE_BLOCK;
         }
         result = STEPNET_RULE_ALLOW;
+        if (r->Flags & STEPNET_RULE_FLAG_IP_ONLY) {
+            *ipOnly = TRUE;
+        }
     }
     return result;
 }
@@ -247,21 +258,6 @@ static BOOLEAN SnParseIpLiteral(const char *s, UINT16 *family, UINT8 addr[16]) {
         return TRUE;
     }
     return FALSE;
-}
-
-/* Policy for a name read from a stream (proxy target, SNI, Host). */
-static BOOLEAN SnTargetAllowed(const char *host, UINT16 port) {
-    UINT16 fam;
-    UINT8 addr[16];
-    BOOLEAN allowed;
-    KIRQL irql = ExAcquireSpinLockShared(&gPolicyLock);
-    if (SnParseIpLiteral(host, &fam, addr)) {
-        allowed = SnMatchRulesLocked(fam, addr, port, 6) == STEPNET_RULE_ALLOW;
-    } else {
-        allowed = SnNameAllowedLocked(host, port);
-    }
-    ExReleaseSpinLockShared(&gPolicyLock, irql);
-    return allowed;
 }
 
 static void SnPushEvent(const STEPNET_EVENT *ev) {
@@ -329,6 +325,158 @@ static void SnFlowDeref(SN_FLOW *f) {
     }
 }
 
+/* ------------------------------------------------------------ decide ---- */
+
+/* What a new outbound connection needs, from the policy at this moment. */
+typedef struct _SN_DECISION {
+    UINT32 Mode;
+    BOOLEAN LeaseExpired;
+    BOOLEAN IsAgent;
+    BOOLEAN Block;
+    UINT32 Reason;
+    SN_KIND Inspect; /* 0 = no stream inspection */
+} SN_DECISION;
+
+/* proxy flows are enforced in allowlist and denylist; name checks only in allowlist */
+static BOOLEAN SnEnforcing(SN_KIND kind, UINT32 mode) {
+    if (kind == SN_KIND_PROXY) {
+        return mode != STEPNET_MODE_OBSERVE;
+    }
+    return mode == STEPNET_MODE_ALLOWLIST;
+}
+
+static void SnDecideLocked(UINT16 family, const UINT8 *addr, UINT16 rport, UINT8 proto, UINT64 pid, SN_DECISION *d) {
+    RtlZeroMemory(d, sizeof(*d));
+    d->Mode = SnEffectiveModeLocked(&d->LeaseExpired);
+    d->IsAgent = gAgentPid != 0 && pid == gAgentPid;
+    if (d->IsAgent) {
+        return;
+    }
+    if (proto == 6 && SnIsProxyLocked(family, addr, rport)) {
+        d->Reason = STEPNET_REASON_PROXY; /* requests are checked in the stream, in every mode */
+        d->Inspect = SN_KIND_PROXY;
+        return;
+    }
+    BOOLEAN ipOnly = FALSE;
+    UINT8 m = SnMatchRulesLocked(family, addr, rport, proto, &ipOnly);
+    if (d->Mode == STEPNET_MODE_ALLOWLIST || d->Mode == STEPNET_MODE_DENYLIST) {
+        if (m == STEPNET_RULE_BLOCK) {
+            d->Block = TRUE;
+            d->Reason = STEPNET_REASON_BLOCK_RULE;
+            return;
+        }
+        if (m == STEPNET_RULE_ALLOW) {
+            d->Reason = STEPNET_REASON_ALLOW_RULE;
+        } else if (d->Mode == STEPNET_MODE_ALLOWLIST) {
+            d->Block = TRUE;
+            d->Reason = STEPNET_REASON_NO_RULE;
+            return;
+        }
+    } else if (d->LeaseExpired) {
+        d->Reason = STEPNET_REASON_LEASE_EXPIRED;
+    }
+    /* Name checks: an address allowed only because an allowed name resolved to
+     * it must carry that name. Explicit IP-only rules need no name. Observe mode
+     * reads names for reporting. */
+    if (proto == 6 && (gFlags & STEPNET_FLAG_CHECK_NAMES) && (rport == 443 || rport == 80) &&
+        (d->Mode == STEPNET_MODE_ALLOWLIST || d->Mode == STEPNET_MODE_OBSERVE) &&
+        !(m == STEPNET_RULE_ALLOW && ipOnly)) {
+        d->Inspect = rport == 443 ? SN_KIND_TLS : SN_KIND_HTTP;
+    }
+}
+
+/* Connect event (also used for capacity failures seen at flow-established). */
+static void SnConnectEvent(UINT64 pid, UINT16 family, UINT8 proto, const UINT8 *addr, UINT16 rport, UINT16 lport,
+                           const FWP_BYTE_BLOB *app, BOOLEAN blocked, UINT32 reason) {
+    STEPNET_EVENT *ev = (STEPNET_EVENT *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(STEPNET_EVENT), SN_TAG);
+    if (ev == NULL) {
+        InterlockedIncrement64((LONG64 *)&gStats.EventsDropped);
+        return;
+    }
+    ev->Type = STEPNET_EVENT_CONNECT;
+    ev->Verdict = blocked ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED;
+    ev->Reason = reason;
+    ev->Pid = pid;
+    SnFillTime(ev);
+    ev->Family = family;
+    ev->Protocol = proto;
+    ev->RemotePort = rport;
+    ev->LocalPort = lport;
+    RtlCopyMemory(ev->RemoteAddr, addr, 16);
+    SnCopyPath(ev->Path, app);
+    SnPushEvent(ev);
+    ExFreePoolWithTag(ev, SN_TAG);
+}
+
+/* Reads the 5-tuple fields of the ALE connect / flow established layers. */
+typedef struct _SN_TUPLE {
+    UINT16 Family;
+    UINT8 Proto;
+    UINT16 RemotePort;
+    UINT16 LocalPort;
+    UINT32 CondFlags;
+    UINT32 Direction;
+    UINT8 Addr[16];
+    const FWP_BYTE_BLOB *App;
+} SN_TUPLE;
+
+static void SnReadTuple(const FWPS_INCOMING_VALUES0 *in, SN_TUPLE *t) {
+    RtlZeroMemory(t, sizeof(*t));
+    const FWPS_INCOMING_VALUE0 *v = in->incomingValue;
+    UINT32 a = 0;
+    switch (in->layerId) {
+    case FWPS_LAYER_ALE_AUTH_CONNECT_V4:
+        t->Family = STEPNET_FAMILY_V4;
+        a = v[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_REMOTE_ADDRESS].value.uint32;
+        t->RemotePort = v[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_REMOTE_PORT].value.uint16;
+        t->LocalPort = v[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_LOCAL_PORT].value.uint16;
+        t->Proto = v[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_PROTOCOL].value.uint8;
+        t->CondFlags = v[FWPS_FIELD_ALE_AUTH_CONNECT_V4_FLAGS].value.uint32;
+        t->App = v[FWPS_FIELD_ALE_AUTH_CONNECT_V4_ALE_APP_ID].value.byteBlob;
+        t->Direction = FWP_DIRECTION_OUTBOUND;
+        break;
+    case FWPS_LAYER_ALE_AUTH_CONNECT_V6:
+        t->Family = STEPNET_FAMILY_V6;
+        if (v[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_REMOTE_ADDRESS].value.byteArray16) {
+            RtlCopyMemory(t->Addr, v[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16, 16);
+        }
+        t->RemotePort = v[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_REMOTE_PORT].value.uint16;
+        t->LocalPort = v[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_LOCAL_PORT].value.uint16;
+        t->Proto = v[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_PROTOCOL].value.uint8;
+        t->CondFlags = v[FWPS_FIELD_ALE_AUTH_CONNECT_V6_FLAGS].value.uint32;
+        t->App = v[FWPS_FIELD_ALE_AUTH_CONNECT_V6_ALE_APP_ID].value.byteBlob;
+        t->Direction = FWP_DIRECTION_OUTBOUND;
+        return;
+    case FWPS_LAYER_ALE_FLOW_ESTABLISHED_V4:
+        t->Family = STEPNET_FAMILY_V4;
+        a = v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_IP_REMOTE_ADDRESS].value.uint32;
+        t->RemotePort = v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_IP_REMOTE_PORT].value.uint16;
+        t->LocalPort = v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_IP_LOCAL_PORT].value.uint16;
+        t->Proto = v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_IP_PROTOCOL].value.uint8;
+        t->Direction = v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_DIRECTION].value.uint32;
+        t->App = v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_ALE_APP_ID].value.byteBlob;
+        break;
+    case FWPS_LAYER_ALE_FLOW_ESTABLISHED_V6:
+        t->Family = STEPNET_FAMILY_V6;
+        if (v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_REMOTE_ADDRESS].value.byteArray16) {
+            RtlCopyMemory(t->Addr, v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16,
+                          16);
+        }
+        t->RemotePort = v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_REMOTE_PORT].value.uint16;
+        t->LocalPort = v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_LOCAL_PORT].value.uint16;
+        t->Proto = v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_PROTOCOL].value.uint8;
+        t->Direction = v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_DIRECTION].value.uint32;
+        t->App = v[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_ALE_APP_ID].value.byteBlob;
+        return;
+    default:
+        return;
+    }
+    t->Addr[0] = (UINT8)(a >> 24);
+    t->Addr[1] = (UINT8)(a >> 16);
+    t->Addr[2] = (UINT8)(a >> 8);
+    t->Addr[3] = (UINT8)a;
+}
+
 /* ------------------------------------------------- ALE_AUTH_CONNECT ---- */
 
 static void NTAPI SnClassifyConnect(const FWPS_INCOMING_VALUES0 *inFixed, const FWPS_INCOMING_METADATA_VALUES0 *inMeta,
@@ -343,63 +491,23 @@ static void NTAPI SnClassifyConnect(const FWPS_INCOMING_VALUES0 *inFixed, const 
     if (!canWrite && out->actionType == FWP_ACTION_BLOCK) {
         return; /* already hard-blocked by a higher-priority filter */
     }
-    BOOLEAN v6 = inFixed->layerId == FWPS_LAYER_ALE_AUTH_CONNECT_V6;
-    UINT16 family = v6 ? STEPNET_FAMILY_V6 : STEPNET_FAMILY_V4;
-    UINT8 addr[16] = {0};
-    UINT16 rport, lport;
-    UINT8 proto;
-    UINT32 condFlags;
-    const FWP_BYTE_BLOB *app;
-    if (v6) {
-        const FWP_BYTE_ARRAY16 *a = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_REMOTE_ADDRESS].value.byteArray16;
-        if (a) {
-            RtlCopyMemory(addr, a->byteArray16, 16);
-        }
-        rport = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_REMOTE_PORT].value.uint16;
-        lport = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_LOCAL_PORT].value.uint16;
-        proto = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_PROTOCOL].value.uint8;
-        condFlags = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_FLAGS].value.uint32;
-        app = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_ALE_APP_ID].value.byteBlob;
-    } else {
-        UINT32 a = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_REMOTE_ADDRESS].value.uint32;
-        addr[0] = (UINT8)(a >> 24);
-        addr[1] = (UINT8)(a >> 16);
-        addr[2] = (UINT8)(a >> 8);
-        addr[3] = (UINT8)a;
-        rport = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_REMOTE_PORT].value.uint16;
-        lport = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_LOCAL_PORT].value.uint16;
-        proto = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_PROTOCOL].value.uint8;
-        condFlags = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_FLAGS].value.uint32;
-        app = inFixed->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_ALE_APP_ID].value.byteBlob;
-    }
+    SN_TUPLE t;
+    SnReadTuple(inFixed, &t);
     UINT64 pid = FWPS_IS_METADATA_FIELD_PRESENT(inMeta, FWPS_METADATA_FIELD_PROCESS_ID) ? inMeta->processId : 0;
 
-    BOOLEAN block = FALSE, leaseExpired = FALSE, isAgent = FALSE;
-    UINT32 reason = STEPNET_REASON_NONE;
+    SN_DECISION d;
     KIRQL irql = ExAcquireSpinLockShared(&gPolicyLock);
-    UINT32 mode = SnEffectiveModeLocked(&leaseExpired);
-    isAgent = gAgentPid != 0 && pid == gAgentPid;
-    if (isAgent) {
-        reason = STEPNET_REASON_NONE;
-    } else if (proto == 6 && SnIsProxyLocked(family, addr, rport)) {
-        reason = STEPNET_REASON_PROXY; /* requests are checked in the stream */
-    } else if (mode == STEPNET_MODE_ALLOWLIST || mode == STEPNET_MODE_DENYLIST) {
-        UINT8 m = SnMatchRulesLocked(family, addr, rport, proto);
-        if (m == STEPNET_RULE_BLOCK) {
-            block = TRUE;
-            reason = STEPNET_REASON_BLOCK_RULE;
-        } else if (m == STEPNET_RULE_ALLOW) {
-            reason = STEPNET_REASON_ALLOW_RULE;
-        } else if (mode == STEPNET_MODE_ALLOWLIST) {
-            block = TRUE;
-            reason = STEPNET_REASON_NO_RULE;
-        }
-    } else if (leaseExpired) {
-        reason = STEPNET_REASON_LEASE_EXPIRED;
-    }
+    SnDecideLocked(t.Family, t.Addr, t.RemotePort, t.Proto, pid, &d);
     ExReleaseSpinLockShared(&gPolicyLock, irql);
 
-    if (block) {
+    /* A flow that must be read needs an inspection slot: decide here, where we
+     * can still block, instead of at flow-established, where we cannot. */
+    if (!d.Block && d.Inspect != 0 && gFlowCount >= SN_MAX_TRACKED_FLOWS) {
+        d.Reason = STEPNET_REASON_CAPACITY;
+        d.Block = SnEnforcing(d.Inspect, d.Mode);
+    }
+
+    if (d.Block) {
         /* also vetoes a hard permit from another provider (rights already cleared) */
         out->actionType = FWP_ACTION_BLOCK;
         out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
@@ -407,34 +515,28 @@ static void NTAPI SnClassifyConnect(const FWPS_INCOMING_VALUES0 *inFixed, const 
         out->actionType = FWP_ACTION_PERMIT;
     }
 
-    if (isAgent || (condFlags & FWP_CONDITION_FLAG_IS_REAUTHORIZE)) {
+    if (d.IsAgent || (t.CondFlags & FWP_CONDITION_FLAG_IS_REAUTHORIZE)) {
         return; /* no event for the client itself or for re-authorization */
     }
     InterlockedIncrement64((LONG64 *)&gStats.Connects);
-    if (block) {
+    if (d.Block) {
         InterlockedIncrement64((LONG64 *)&gStats.Blocks);
     }
-    STEPNET_EVENT *ev = (STEPNET_EVENT *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(STEPNET_EVENT), SN_TAG);
-    if (ev == NULL) {
-        InterlockedIncrement64((LONG64 *)&gStats.EventsDropped);
-        return;
-    }
-    ev->Type = STEPNET_EVENT_CONNECT;
-    ev->Verdict = block ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED;
-    ev->Reason = reason;
-    ev->Pid = pid;
-    SnFillTime(ev);
-    ev->Family = family;
-    ev->Protocol = proto;
-    ev->RemotePort = rport;
-    ev->LocalPort = lport;
-    RtlCopyMemory(ev->RemoteAddr, addr, 16);
-    SnCopyPath(ev->Path, app);
-    SnPushEvent(ev);
-    ExFreePoolWithTag(ev, SN_TAG);
+    SnConnectEvent(pid, t.Family, t.Proto, t.Addr, t.RemotePort, t.LocalPort, t.App, d.Block, d.Reason);
 }
 
 /* --------------------------------------------- ALE_FLOW_ESTABLISHED ---- */
+
+/* Inspection could not be set up for a flow that needed it. */
+static void SnInspectionUnavailable(UINT64 flowHandle, UINT64 pid, const SN_TUPLE *t, SN_KIND kind, UINT32 mode) {
+    BOOLEAN enforce = SnEnforcing(kind, mode);
+    if (enforce) {
+        FwpsFlowAbort0(flowHandle);
+        InterlockedIncrement64((LONG64 *)&gStats.Blocks);
+    }
+    SnConnectEvent(pid, t->Family, t->Proto, t->Addr, t->RemotePort, t->LocalPort, t->App, enforce,
+                   STEPNET_REASON_CAPACITY);
+}
 
 static void NTAPI SnClassifyFlow(const FWPS_INCOMING_VALUES0 *inFixed, const FWPS_INCOMING_METADATA_VALUES0 *inMeta,
                                  void *layerData, const void *classifyContext, const FWPS_FILTER3 *filter,
@@ -448,77 +550,44 @@ static void NTAPI SnClassifyFlow(const FWPS_INCOMING_VALUES0 *inFixed, const FWP
     if (gUnloading || !FWPS_IS_METADATA_FIELD_PRESENT(inMeta, FWPS_METADATA_FIELD_FLOW_HANDLE)) {
         return;
     }
-    BOOLEAN v6 = inFixed->layerId == FWPS_LAYER_ALE_FLOW_ESTABLISHED_V6;
-    UINT16 family = v6 ? STEPNET_FAMILY_V6 : STEPNET_FAMILY_V4;
-    UINT8 addr[16] = {0};
-    UINT16 rport, lport;
-    UINT32 dir;
-    const FWP_BYTE_BLOB *app;
-    if (v6) {
-        const FWP_BYTE_ARRAY16 *a = inFixed->incomingValue[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_REMOTE_ADDRESS].value.byteArray16;
-        if (a) {
-            RtlCopyMemory(addr, a->byteArray16, 16);
-        }
-        rport = inFixed->incomingValue[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_REMOTE_PORT].value.uint16;
-        lport = inFixed->incomingValue[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_LOCAL_PORT].value.uint16;
-        dir = inFixed->incomingValue[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_DIRECTION].value.uint32;
-        app = inFixed->incomingValue[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_ALE_APP_ID].value.byteBlob;
-    } else {
-        UINT32 a = inFixed->incomingValue[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_IP_REMOTE_ADDRESS].value.uint32;
-        addr[0] = (UINT8)(a >> 24);
-        addr[1] = (UINT8)(a >> 16);
-        addr[2] = (UINT8)(a >> 8);
-        addr[3] = (UINT8)a;
-        rport = inFixed->incomingValue[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_IP_REMOTE_PORT].value.uint16;
-        lport = inFixed->incomingValue[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_IP_LOCAL_PORT].value.uint16;
-        dir = inFixed->incomingValue[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_DIRECTION].value.uint32;
-        app = inFixed->incomingValue[FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_ALE_APP_ID].value.byteBlob;
-    }
-    if (dir != FWP_DIRECTION_OUTBOUND) {
+    SN_TUPLE t;
+    SnReadTuple(inFixed, &t);
+    if (t.Direction != FWP_DIRECTION_OUTBOUND || t.Proto != 6) {
         return;
     }
+    BOOLEAN v6 = t.Family == STEPNET_FAMILY_V6;
     UINT64 pid = FWPS_IS_METADATA_FIELD_PRESENT(inMeta, FWPS_METADATA_FIELD_PROCESS_ID) ? inMeta->processId : 0;
 
-    SN_KIND kind = 0;
+    SN_DECISION d;
     KIRQL irql = ExAcquireSpinLockShared(&gPolicyLock);
-    BOOLEAN leaseExpired;
-    UINT32 mode = SnEffectiveModeLocked(&leaseExpired);
-    if (gAgentPid != 0 && pid == gAgentPid) {
-        kind = 0;
-    } else if (SnIsProxyLocked(family, addr, rport)) {
-        kind = SN_KIND_PROXY; /* always read: proxied targets are reported in every mode */
-    } else if (mode == STEPNET_MODE_ALLOWLIST && (gFlags & STEPNET_FLAG_CHECK_NAMES)) {
-        if (rport == 443) {
-            kind = SN_KIND_TLS;
-        } else if (rport == 80) {
-            kind = SN_KIND_HTTP;
-        }
-    }
+    SnDecideLocked(t.Family, t.Addr, t.RemotePort, t.Proto, pid, &d);
     ExReleaseSpinLockShared(&gPolicyLock, irql);
-    if (kind == 0) {
+    if (d.Block || d.Inspect == 0) {
         return;
     }
-    if (InterlockedIncrement(&gFlowCount) > SN_MAX_TRACKED_FLOWS) {
+    if (InterlockedIncrement(&gFlowCount) > SN_MAX_TRACKED_FLOWS + SN_FLOW_HEADROOM) {
         InterlockedDecrement(&gFlowCount);
-        return; /* over budget: this flow is decided by its address only */
+        SnInspectionUnavailable(inMeta->flowHandle, pid, &t, d.Inspect, d.Mode);
+        return;
     }
     SN_FLOW *f = (SN_FLOW *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(SN_FLOW), SN_TAG);
     if (f == NULL) {
         InterlockedDecrement(&gFlowCount);
+        SnInspectionUnavailable(inMeta->flowHandle, pid, &t, d.Inspect, d.Mode);
         return;
     }
     f->Ref = 1; /* owned by the WFP association, released in flowDeleteFn */
     f->FlowId = inMeta->flowHandle;
     f->LayerId = v6 ? FWPS_LAYER_STREAM_V6 : FWPS_LAYER_STREAM_V4;
     f->CalloutId = v6 ? gCalloutIds[5] : gCalloutIds[4];
-    f->Kind = kind;
+    f->Kind = d.Inspect;
     f->State = SN_ST_REQUEST;
     f->Pid = pid;
-    f->Family = family;
-    f->RemotePort = rport;
-    f->LocalPort = lport;
-    RtlCopyMemory(f->RemoteAddr, addr, 16);
-    SnCopyPath(f->Path, app);
+    f->Family = t.Family;
+    f->RemotePort = t.RemotePort;
+    f->LocalPort = t.LocalPort;
+    RtlCopyMemory(f->RemoteAddr, t.Addr, 16);
+    SnCopyPath(f->Path, t.App);
 
     /* Association happens under gFlowLock so the unload sweep (which sets
      * gUnloading under the same lock) sees every associated flow. */
@@ -535,6 +604,9 @@ static void NTAPI SnClassifyFlow(const FWPS_INCOMING_VALUES0 *inFixed, const FWP
     if (!NT_SUCCESS(st)) {
         InterlockedDecrement(&gFlowCount);
         SnFlowDeref(f);
+        if (st != STATUS_SHUTDOWN_IN_PROGRESS) {
+            SnInspectionUnavailable(inMeta->flowHandle, pid, &t, d.Inspect, d.Mode);
+        }
         return;
     }
     InterlockedIncrement64((LONG64 *)&gStats.FlowsInspected);
@@ -580,6 +652,15 @@ static void SnDropConnection(FWPS_STREAM_CALLOUT_IO_PACKET0 *io, FWPS_CLASSIFY_O
     out->actionType = FWP_ACTION_NONE; /* ignored for stream actions other than NONE */
 }
 
+/* Enforcing: drop; otherwise stop inspecting and let the flow run. */
+static void SnGiveUp(FWPS_STREAM_CALLOUT_IO_PACKET0 *io, FWPS_CLASSIFY_OUT0 *out, SN_FLOW *f, BOOLEAN enforce) {
+    if (enforce) {
+        SnDropConnection(io, out, f);
+    } else {
+        SnAllowConnection(io, out, f);
+    }
+}
+
 /* Returns FALSE if it asked for more data (caller returns). */
 static BOOLEAN SnNeedMore(FWPS_STREAM_CALLOUT_IO_PACKET0 *io, FWPS_CLASSIFY_OUT0 *out, SIZE_T have, SIZE_T want) {
     if (want <= have || want > SN_MAX_INSPECT || (out->flags & FWPS_CLASSIFY_OUT_FLAG_NO_MORE_DATA) ||
@@ -587,7 +668,7 @@ static BOOLEAN SnNeedMore(FWPS_STREAM_CALLOUT_IO_PACKET0 *io, FWPS_CLASSIFY_OUT0
         return TRUE; /* cannot wait: caller treats it as unreadable */
     }
     io->streamAction = FWPS_STREAM_ACTION_NEED_MORE_DATA;
-    io->countBytesRequired = (UINT32)(want - have);
+    io->countBytesRequired = (UINT32)(want - have); /* additional bytes (FWPS_STREAM_CALLOUT_IO_PACKET0) */
     io->countBytesEnforced = 0;
     out->actionType = FWP_ACTION_NONE;
     return FALSE;
@@ -601,10 +682,44 @@ static UINT32 SnModeNow(void) {
     return mode;
 }
 
-/* An outbound HTTP request on a proxy or port-80 flow. */
+/*
+ * Policy for a name read from a stream (proxy target, SNI, Host).
+ * Allowlist: an allow rule (IP literal) or an allowed name. Denylist: not hit
+ * by a block rule (names are not denylisted). Observe: the allowlist answer,
+ * reported only ("would be blocked"), or NONE when no names are configured.
+ */
+static UINT32 SnTargetReason(const char *host, UINT16 port, UINT32 mode, BOOLEAN *allowed) {
+    UINT16 fam;
+    UINT8 addr[16];
+    BOOLEAN ipOnly;
+    BOOLEAN ok;
+    UINT32 reason;
+    KIRQL irql = ExAcquireSpinLockShared(&gPolicyLock);
+    BOOLEAN literal = SnParseIpLiteral(host, &fam, addr);
+    UINT8 m = literal ? SnMatchRulesLocked(fam, addr, port, 6, &ipOnly) : 0;
+    if (mode == STEPNET_MODE_DENYLIST) {
+        ok = m != STEPNET_RULE_BLOCK;
+        reason = ok ? STEPNET_REASON_NONE : STEPNET_REASON_BLOCK_RULE;
+    } else {
+        ok = literal ? m == STEPNET_RULE_ALLOW : SnNameAllowedLocked(host, port);
+        reason = ok ? STEPNET_REASON_NAME_ALLOWED : STEPNET_REASON_NAME_DENIED;
+        if (mode == STEPNET_MODE_OBSERVE && gNameCount == 0 && gRuleCount == 0) {
+            reason = STEPNET_REASON_NONE;
+        }
+    }
+    ExReleaseSpinLockShared(&gPolicyLock, irql);
+    *allowed = ok;
+    return reason;
+}
+
+/* An outbound request head on a proxy or port-80 flow. */
 static void SnHandleRequest(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STREAM_CALLOUT_IO_PACKET0 *io,
                             FWPS_CLASSIFY_OUT0 *out) {
-    BOOLEAN enforce = SnModeNow() == STEPNET_MODE_ALLOWLIST;
+    UINT32 mode = SnModeNow();
+    BOOLEAN enforce = SnEnforcing(f->Kind, mode);
+    BOOLEAN proxy = f->Kind == SN_KIND_PROXY;
+    UINT16 opaqueKind = proxy ? STEPNET_NAME_PROXY_OPAQUE : STEPNET_NAME_HTTP_HOST;
+    UINT16 verdict = enforce ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED;
     sn_http_request req;
     sn_result r = sn_parse_http_request(buf, have, SN_MAX_INSPECT, &req);
 
@@ -615,80 +730,64 @@ static void SnHandleRequest(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STRE
         r = SN_MALFORMED; /* too big or the flow is ending */
     }
     if (r == SN_NOT_MATCH) {
-        if (f->Kind == SN_KIND_PROXY && f->State == SN_ST_WAIT_RESPONSE) {
-            /* tunnel bytes sent before the proxy answered (e.g. an early ClientHello) */
-            SnPermitBytes(io, out, io->streamData->dataLength);
+        if (proxy && f->State == SN_ST_WAIT_RESPONSE) {
+            /* tunnel bytes before the proxy answered CONNECT: if CONNECT fails the
+             * proxy would read them as a request, so do not let them through */
+            SnNameEvent(f, opaqueKind, NULL, 0, verdict, STEPNET_REASON_UNSUPPORTED);
+            SnGiveUp(io, out, f, enforce);
             return;
         }
-        if (f->Kind == SN_KIND_HTTP) {
-            SnAllowConnection(io, out, f); /* not HTTP on port 80: address rule already applied */
-            return;
-        }
-        /* proxy flow that is not plain HTTP/1.x: TLS to the proxy, SOCKS, ... */
-        SnNameEvent(f, STEPNET_NAME_PROXY_OPAQUE, NULL, 0, enforce ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED,
-                    STEPNET_REASON_UNSUPPORTED);
-        if (enforce) {
-            SnDropConnection(io, out, f);
-        } else {
-            SnAllowConnection(io, out, f);
-        }
+        /* not HTTP: TLS to the proxy, SOCKS, or a non-HTTP protocol on port 80 */
+        SnNameEvent(f, opaqueKind, NULL, proxy ? 0 : f->RemotePort, verdict,
+                    proxy ? STEPNET_REASON_UNSUPPORTED : STEPNET_REASON_NO_NAME);
+        SnGiveUp(io, out, f, enforce);
         return;
     }
-    if (r == SN_MALFORMED || (r == SN_OK && req.http2_preface)) {
-        if (f->Kind == SN_KIND_PROXY) {
-            SnNameEvent(f, STEPNET_NAME_PROXY_OPAQUE, NULL, 0,
-                        enforce ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED, STEPNET_REASON_UNSUPPORTED);
-        } else if (enforce) {
-            SnNameEvent(f, STEPNET_NAME_HTTP_HOST, NULL, f->RemotePort, STEPNET_VERDICT_BLOCKED,
-                        STEPNET_REASON_UNSUPPORTED);
-        }
-        if (enforce) {
-            SnDropConnection(io, out, f);
-        } else {
-            SnAllowConnection(io, out, f);
-        }
+    if (r == SN_MALFORMED || req.http2_preface || (!proxy && req.kind == SN_HTTP_CONNECT) ||
+        (proxy && f->State == SN_ST_WAIT_RESPONSE)) {
+        /* malformed, HTTP/2, CONNECT to a non-proxy, or a request pipelined behind
+         * a pending CONNECT (its response could be mistaken for CONNECT's) */
+        SnNameEvent(f, opaqueKind, NULL, 0, verdict, STEPNET_REASON_UNSUPPORTED);
+        SnGiveUp(io, out, f, enforce);
         return;
     }
 
-    /* SN_OK: one request head */
+    /* one request head */
     UINT16 kind = STEPNET_NAME_HTTP_HOST;
-    UINT16 tport = req.port;
-    if (f->Kind == SN_KIND_PROXY) {
+    UINT16 tport = f->RemotePort; /* direct: the socket's port, never the Host port */
+    if (proxy) {
         if (req.kind == SN_HTTP_CONNECT) {
             kind = STEPNET_NAME_PROXY_CONNECT;
+            if (f->SawNonConnect) {
+                /* CONNECT after a plain request on the same connection: the earlier
+                 * request's response could be read as CONNECT's answer */
+                SnNameEvent(f, kind, req.host, req.port, verdict, STEPNET_REASON_UNSUPPORTED);
+                SnGiveUp(io, out, f, enforce);
+                return;
+            }
         } else if (req.kind == SN_HTTP_ABSOLUTE) {
             kind = STEPNET_NAME_PROXY_ABSOLUTE;
-            if (tport == 0) {
-                tport = 80;
-            }
+            f->SawNonConnect = TRUE;
         } else {
             /* origin-form to a proxy is a request for the proxy itself */
-            SnNameEvent(f, STEPNET_NAME_PROXY_OPAQUE, req.has_host ? req.host : NULL, 0,
-                        enforce ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED, STEPNET_REASON_UNSUPPORTED);
-            if (enforce) {
-                SnDropConnection(io, out, f);
-            } else {
-                SnAllowConnection(io, out, f);
-            }
+            SnNameEvent(f, STEPNET_NAME_PROXY_OPAQUE, req.has_host ? req.host : NULL, 0, verdict,
+                        STEPNET_REASON_UNSUPPORTED);
+            SnGiveUp(io, out, f, enforce);
             return;
         }
-    } else {
-        tport = f->RemotePort;
+        tport = req.port;
     }
-
-    BOOLEAN allowed = TRUE;
-    if (req.has_host) {
-        allowed = !enforce || SnTargetAllowed(req.host, tport);
-    } else if (enforce && f->Kind == SN_KIND_PROXY) {
-        allowed = FALSE;
+    if (!req.has_host) {
+        /* HTTP/1.0 without Host: no name to check */
+        SnNameEvent(f, kind, NULL, tport, verdict, STEPNET_REASON_NO_NAME);
+        SnGiveUp(io, out, f, enforce);
+        return;
     }
-    /* direct HTTP: report only refusals; proxy: report every request (the real target) */
-    if (f->Kind == SN_KIND_PROXY || !allowed) {
-        SnNameEvent(f, kind, req.has_host ? req.host : NULL, tport,
-                    allowed ? STEPNET_VERDICT_ALLOWED : STEPNET_VERDICT_BLOCKED,
-                    allowed ? STEPNET_REASON_NAME_ALLOWED : STEPNET_REASON_NAME_DENIED);
-    }
-    if (!allowed) {
+    BOOLEAN allowed;
+    UINT32 reason = SnTargetReason(req.host, tport, mode, &allowed);
+    BOOLEAN drop = enforce && !allowed;
+    SnNameEvent(f, kind, req.host, tport, drop ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED, reason);
+    if (drop) {
         SnDropConnection(io, out, f);
         return;
     }
@@ -699,53 +798,93 @@ static void SnHandleRequest(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STRE
         return;
     }
     if (req.chunked) {
-        /* body length unknown: the next request cannot be found reliably */
-        if (enforce && f->Kind == SN_KIND_PROXY) {
-            SnNameEvent(f, kind, req.host, tport, STEPNET_VERDICT_BLOCKED, STEPNET_REASON_UNSUPPORTED);
-            SnDropConnection(io, out, f);
-        } else {
-            SnAllowConnection(io, out, f);
-        }
-        return;
+        sn_chunk_init(&f->Chunk);
+        f->InChunked = TRUE;
+    } else {
+        f->SkipBytes = req.content_length;
     }
-    f->SkipBytes = req.content_length;
     SnPermitBytes(io, out, req.header_len);
 }
 
-static void SnHandleTls(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STREAM_CALLOUT_IO_PACKET0 *io,
+static void SnHandleTls(SN_FLOW *f, UINT8 *buf, SIZE_T have, FWPS_STREAM_CALLOUT_IO_PACKET0 *io,
                         FWPS_CLASSIFY_OUT0 *out) {
     char name[SN_MAX_NAME + 1];
     sn_size need = 0;
+    UINT32 mode = SnModeNow();
+    BOOLEAN enforce = SnEnforcing(f->Kind, mode);
+    UINT16 verdict = enforce ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED;
     sn_result r = sn_parse_tls_sni(buf, have, name, &need);
     if (r == SN_NEED_MORE) {
         if (!SnNeedMore(io, out, have, need)) {
             return;
         }
-        r = SN_OK; /* cannot wait: no visible name */
-        name[0] = 0;
+        r = SN_MALFORMED; /* larger than we inspect, or the flow is ending: unreadable */
     }
     if (r == SN_NOT_MATCH || (r == SN_OK && name[0] == 0)) {
-        SnAllowConnection(io, out, f); /* no name to check: the address rule decided */
+        /* not TLS, or TLS without SNI: no name to check */
+        SnNameEvent(f, STEPNET_NAME_TLS_SNI, NULL, f->RemotePort, verdict, STEPNET_REASON_NO_NAME);
+        SnGiveUp(io, out, f, enforce);
         return;
     }
-    BOOLEAN enforce = SnModeNow() == STEPNET_MODE_ALLOWLIST;
     if (r == SN_MALFORMED) {
-        if (enforce) {
-            SnNameEvent(f, STEPNET_NAME_TLS_SNI, NULL, f->RemotePort, STEPNET_VERDICT_BLOCKED,
-                        STEPNET_REASON_UNSUPPORTED);
-            SnDropConnection(io, out, f);
-        } else {
-            SnAllowConnection(io, out, f);
-        }
+        SnNameEvent(f, STEPNET_NAME_TLS_SNI, NULL, f->RemotePort, verdict, STEPNET_REASON_UNSUPPORTED);
+        SnGiveUp(io, out, f, enforce);
         return;
     }
-    if (enforce && !SnTargetAllowed(name, f->RemotePort)) {
-        /* the address was allowed (e.g. a shared CDN address) but the name asked for is not */
-        SnNameEvent(f, STEPNET_NAME_TLS_SNI, name, f->RemotePort, STEPNET_VERDICT_BLOCKED, STEPNET_REASON_NAME_DENIED);
+    BOOLEAN allowed;
+    UINT32 reason = SnTargetReason(name, f->RemotePort, mode, &allowed);
+    BOOLEAN drop = enforce && !allowed;
+    SnNameEvent(f, STEPNET_NAME_TLS_SNI, name, f->RemotePort, drop ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED,
+                reason);
+    if (drop) {
         SnDropConnection(io, out, f);
         return;
     }
     SnAllowConnection(io, out, f);
+}
+
+/* Passes request body bytes (Content-Length or chunked). Returns TRUE if it set the output. */
+static BOOLEAN SnHandleBody(SN_FLOW *f, FWPS_STREAM_DATA0 *sd, SIZE_T len, FWPS_STREAM_CALLOUT_IO_PACKET0 *io,
+                            FWPS_CLASSIFY_OUT0 *out) {
+    if (f->SkipBytes > 0) {
+        SIZE_T n = (UINT64)len < f->SkipBytes ? len : (SIZE_T)f->SkipBytes;
+        f->SkipBytes -= n;
+        SnPermitBytes(io, out, n);
+        return TRUE;
+    }
+    if (!f->InChunked) {
+        return FALSE;
+    }
+    UINT64 left = sn_chunk_data_left(&f->Chunk);
+    if (left > 0) {
+        /* chunk payload: pass without copying */
+        SIZE_T n = (UINT64)len < left ? len : (SIZE_T)left;
+        sn_chunk_skip(&f->Chunk, n);
+        SnPermitBytes(io, out, n);
+        return TRUE;
+    }
+    /* chunk size lines / trailers: small, read them */
+    SIZE_T copied = 0;
+    FwpsCopyStreamDataToBuffer0(sd, f->Buf, len < SN_MAX_INSPECT ? len : SN_MAX_INSPECT, &copied);
+    sn_size used = 0;
+    sn_result r = sn_chunk_consume(&f->Chunk, f->Buf, copied, &used);
+    if (r == SN_MALFORMED) {
+        BOOLEAN enforce = SnEnforcing(f->Kind, SnModeNow());
+        SnNameEvent(f, f->Kind == SN_KIND_PROXY ? STEPNET_NAME_PROXY_OPAQUE : STEPNET_NAME_HTTP_HOST, NULL, 0,
+                    enforce ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED, STEPNET_REASON_UNSUPPORTED);
+        SnGiveUp(io, out, f, enforce);
+        return TRUE;
+    }
+    if (r == SN_OK) {
+        f->InChunked = FALSE; /* body ended: the next bytes are the next request */
+    }
+    if (used == 0) {
+        /* defensive: never return without progress */
+        SnGiveUp(io, out, f, SnEnforcing(f->Kind, SnModeNow()));
+        return TRUE;
+    }
+    SnPermitBytes(io, out, used);
+    return TRUE;
 }
 
 static void NTAPI SnClassifyStream(const FWPS_INCOMING_VALUES0 *inFixed, const FWPS_INCOMING_METADATA_VALUES0 *inMeta,
@@ -756,6 +895,7 @@ static void NTAPI SnClassifyStream(const FWPS_INCOMING_VALUES0 *inFixed, const F
     UNREFERENCED_PARAMETER(classifyContext);
     UNREFERENCED_PARAMETER(filter);
 
+    /* FWPS_RIGHT_ACTION_WRITE has no meaning at the stream layer */
     FWPS_STREAM_CALLOUT_IO_PACKET0 *io = (FWPS_STREAM_CALLOUT_IO_PACKET0 *)layerData;
     if (io == NULL || io->streamData == NULL) {
         out->actionType = FWP_ACTION_PERMIT;
@@ -780,14 +920,11 @@ static void NTAPI SnClassifyStream(const FWPS_INCOMING_VALUES0 *inFixed, const F
         goto done;
     }
     if (io->missedBytes != 0) {
-        /* a higher filter removed bytes: our view of the request is incomplete */
-        if (SnModeNow() == STEPNET_MODE_ALLOWLIST) {
-            SnNameEvent(f, f->Kind == SN_KIND_TLS ? STEPNET_NAME_TLS_SNI : STEPNET_NAME_PROXY_OPAQUE, NULL, 0,
-                        STEPNET_VERDICT_BLOCKED, STEPNET_REASON_UNSUPPORTED);
-            SnDropConnection(io, out, f);
-        } else {
-            SnAllowConnection(io, out, f);
-        }
+        /* a higher filter removed bytes: our view of the stream is incomplete */
+        BOOLEAN enforce = SnEnforcing(f->Kind, SnModeNow());
+        SnNameEvent(f, f->Kind == SN_KIND_TLS ? STEPNET_NAME_TLS_SNI : STEPNET_NAME_PROXY_OPAQUE, NULL, 0,
+                    enforce ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED, STEPNET_REASON_UNSUPPORTED);
+        SnGiveUp(io, out, f, enforce);
         goto done;
     }
 
@@ -814,12 +951,8 @@ static void NTAPI SnClassifyStream(const FWPS_INCOMING_VALUES0 *inFixed, const F
                 SnPermitBytes(io, out, len);
                 goto done;
             }
-            /* not an HTTP answer */
-            if (SnModeNow() == STEPNET_MODE_ALLOWLIST) {
-                SnDropConnection(io, out, f);
-            } else {
-                SnAllowConnection(io, out, f);
-            }
+            /* not an HTTP answer (e.g. the rest of an earlier response body) */
+            SnGiveUp(io, out, f, SnEnforcing(f->Kind, SnModeNow()));
             goto done;
         }
         SnPermitBytes(io, out, len);
@@ -827,22 +960,18 @@ static void NTAPI SnClassifyStream(const FWPS_INCOMING_VALUES0 *inFixed, const F
     }
 
     /* outbound */
-    if (f->SkipBytes > 0) {
-        SIZE_T n = (UINT64)len < f->SkipBytes ? len : (SIZE_T)f->SkipBytes;
-        f->SkipBytes -= n;
-        SnPermitBytes(io, out, n);
-        goto done;
-    }
     if (f->Buf == NULL) {
         f->Buf = (UINT8 *)ExAllocatePoolZero(NonPagedPoolNx, SN_MAX_INSPECT, SN_TAG);
         if (f->Buf == NULL) {
-            if (SnModeNow() == STEPNET_MODE_ALLOWLIST) {
-                SnDropConnection(io, out, f);
-            } else {
-                SnAllowConnection(io, out, f);
-            }
+            BOOLEAN enforce = SnEnforcing(f->Kind, SnModeNow());
+            SnNameEvent(f, STEPNET_NAME_NONE, NULL, 0, enforce ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED,
+                        STEPNET_REASON_CAPACITY);
+            SnGiveUp(io, out, f, enforce);
             goto done;
         }
+    }
+    if (SnHandleBody(f, sd, len, io, out)) {
+        goto done;
     }
     SIZE_T copied = 0;
     FwpsCopyStreamDataToBuffer0(sd, f->Buf, len < SN_MAX_INSPECT ? len : SN_MAX_INSPECT, &copied);
@@ -1105,7 +1234,8 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
         for (ULONG i = 0; i < n; i++) {
             if ((in[i].Family != STEPNET_FAMILY_V4 && in[i].Family != STEPNET_FAMILY_V6) ||
                 (in[i].Action != STEPNET_RULE_ALLOW && in[i].Action != STEPNET_RULE_BLOCK) ||
-                in[i].PrefixLen > (in[i].Family == STEPNET_FAMILY_V4 ? 32 : 128)) {
+                in[i].PrefixLen > (in[i].Family == STEPNET_FAMILY_V4 ? 32 : 128) ||
+                (in[i].Flags & ~STEPNET_RULE_FLAG_IP_ONLY) != 0) {
                 return STATUS_INVALID_PARAMETER;
             }
         }
@@ -1186,7 +1316,9 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
         irql = ExAcquireSpinLockShared(&gPolicyLock);
         s.Mode = gMode;
         ExReleaseSpinLockShared(&gPolicyLock, irql);
-        s.LeaseExpired = (UINT32)gLeaseExpired;
+        irql = ExAcquireSpinLockShared(&gPolicyLock);
+        s.LeaseExpired = SnLeaseOkLocked() ? 0 : 1; /* current deadline, not the last classify */
+        ExReleaseSpinLockShared(&gPolicyLock, irql);
         *(STEPNET_STATS *)buf = s;
         *info = sizeof(STEPNET_STATS);
         return STATUS_SUCCESS;

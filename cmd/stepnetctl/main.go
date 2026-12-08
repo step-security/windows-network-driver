@@ -78,8 +78,9 @@ func watch(args []string) {
 	mode := fs.String("mode", "observe", "observe | allowlist | denylist")
 	checkNames := fs.Bool("check-names", false, "allowlist: check SNI / Host on 443/80")
 	lease := fs.Duration("lease", 15*time.Second, "lease (0 = none)")
-	var allow, block, names, proxies multi
-	fs.Var(&allow, "allow", "allow prefix[:port] (repeatable), e.g. 10.0.0.0/8 or 1.2.3.4/32:443")
+	var allow, resolved, block, names, proxies multi
+	fs.Var(&allow, "allow", "explicit IP-only allow prefix[:port] (repeatable), e.g. 10.0.0.0/8 or 1.2.3.4/32:443")
+	fs.Var(&resolved, "allow-resolved", "allow prefix[:port] learned from a name: 443/80 need an allowed name (repeatable)")
 	fs.Var(&block, "block", "block prefix[:port] (repeatable)")
 	fs.Var(&names, "name", "allowed host name (repeatable), e.g. github.com or *.github.com")
 	fs.Var(&proxies, "proxy", "explicit proxy ip:port (repeatable)")
@@ -95,7 +96,7 @@ func watch(args []string) {
 		die(fmt.Errorf("unknown -mode %q", *mode))
 	}
 	var rules []stepnet.Rule
-	parse := func(list []string, blockRule bool) {
+	parse := func(list []string, blockRule, ipOnly bool) {
 		for _, s := range list {
 			var port uint16
 			if i := strings.LastIndex(s, ":"); i > strings.LastIndex(s, "/") && strings.Contains(s, "/") {
@@ -110,11 +111,12 @@ func watch(args []string) {
 			if err != nil {
 				die(err)
 			}
-			rules = append(rules, stepnet.Rule{Prefix: p, Port: port, Block: blockRule})
+			rules = append(rules, stepnet.Rule{Prefix: p, Port: port, Block: blockRule, IPOnly: ipOnly})
 		}
 	}
-	parse(allow, false)
-	parse(block, true)
+	parse(allow, false, true)
+	parse(resolved, false, false)
+	parse(block, true, false)
 	var ps []netip.AddrPort
 	for _, p := range proxies {
 		ap, err := netip.ParseAddrPort(p)

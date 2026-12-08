@@ -16,8 +16,20 @@ Policy (mode, address rules, allowed names, proxy endpoints) is pushed by the cl
 period, the driver stops enforcing (fails open) and reports it. WFP objects live in a dynamic session owned
 by the driver, so they disappear when the driver unloads.
 
-Not supported in v1 (blocked in allowlist mode, reported otherwise): HTTP/2 or TLS to the proxy, chunked
-request bodies through a proxy, non-HTTP proxy protocols.
+### Block-mode rules (decided 2026-12-08 after industry research + Astra review)
+
+| Case | Block mode | Audit / observe |
+|---|---|---|
+| Inspection table full / no kernel memory | refuse the new connection (at ALE connect; `FwpsFlowAbort0` if it fails later) | allow, report `capacity` |
+| ClientHello split across TLS records | records joined (up to 16 KB) and the SNI checked; unreadable = blocked | same parsing, allow, report |
+| Chunked request bodies | chunk framing followed, every next request on the connection is checked | same |
+| Request pipelined behind a pending CONNECT, CONNECT after a plain request, tunnel bytes before the proxy answers | dropped | allow, report `unsupported` |
+| Allowed address but no readable name (TLS without SNI, non-HTTP on 80, no Host) | dropped, unless the address is an explicit **IP-only** rule | allow, report `no_name` |
+| HTTP/2 or TLS to the proxy, non-HTTP proxy protocols | dropped | allow, report `unsupported` |
+
+Addresses learned by resolving an allowed name are sent without `IPOnly`, so 443/80 flows to them must carry
+an allowed name (a shared CDN address does not allow every site on it). Explicit IP/CIDR policy entries are
+sent with `IPOnly`.
 
 ## Layout
 

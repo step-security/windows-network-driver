@@ -80,43 +80,70 @@ int sn_name_matches(const char *pattern, const char *name) {
 static sn_u32 sn_be16(const sn_u8 *p) { return ((sn_u32)p[0] << 8) | p[1]; }
 static sn_u32 sn_be24(const sn_u8 *p) { return ((sn_u32)p[0] << 16) | ((sn_u32)p[1] << 8) | p[2]; }
 
-sn_result sn_parse_tls_sni(const sn_u8 *buf, sn_size len, char name[SN_MAX_NAME + 1], sn_size *need) {
+/*
+ * Joins the handshake bytes of consecutive handshake records in place:
+ * after it, buf[5 .. 5+*hs_len) holds the handshake message contiguously.
+ */
+static sn_result sn_tls_join(sn_u8 *buf, sn_size len, sn_size *hs_len, sn_size *need) {
+    sn_size in = 0;       /* read offset (record headers) */
+    sn_size outp = 5;     /* write offset (joined handshake bytes) */
+    sn_size want = 0;     /* handshake bytes needed (4 + body), known after 4 bytes */
+    int first = 1;
+    for (;;) {
+        if (len - in < 5) {
+            *need = in + 5;
+            return SN_NEED_MORE;
+        }
+        if (buf[in] != 0x16 || buf[in + 1] != 0x03) {
+            return first ? SN_NOT_MATCH : SN_MALFORMED; /* interleaved non-handshake record */
+        }
+        sn_u32 rlen = sn_be16(buf + in + 3);
+        if (rlen == 0 || rlen > SN_TLS_MAX_RECORD) {
+            return SN_MALFORMED;
+        }
+        if (len - in - 5 < rlen) {
+            *need = in + 5 + rlen;
+            return SN_NEED_MORE;
+        }
+        /* move this record's payload down over the record header(s) */
+        sn_size src = in + 5;
+        for (sn_size k = 0; k < rlen; k++) {
+            buf[outp + k] = buf[src + k];
+        }
+        outp += rlen;
+        in = src + rlen;
+        first = 0;
+        sn_size have = outp - 5;
+        if (want == 0 && have >= 4) {
+            if (buf[5] != 0x01) {
+                return SN_MALFORMED; /* not a ClientHello */
+            }
+            want = 4 + (sn_size)sn_be24(buf + 6);
+        }
+        if (want != 0 && have >= want) {
+            *hs_len = want;
+            return SN_OK;
+        }
+    }
+}
+
+sn_result sn_parse_tls_sni(sn_u8 *buf, sn_size len, char name[SN_MAX_NAME + 1], sn_size *need) {
     name[0] = 0;
     *need = 0;
     if (len == 0) {
         *need = 5;
         return SN_NEED_MORE;
     }
-    if (buf[0] != 0x16) { /* handshake record */
+    if (buf[0] != 0x16 || (len >= 2 && buf[1] != 0x03)) {
         return SN_NOT_MATCH;
     }
-    if (len >= 2 && buf[1] != 0x03) {
-        return SN_NOT_MATCH;
+    sn_size hs_len = 0;
+    sn_result jr = sn_tls_join(buf, len, &hs_len, need);
+    if (jr != SN_OK) {
+        return jr;
     }
-    if (len < 5) {
-        *need = 5;
-        return SN_NEED_MORE;
-    }
-    sn_u32 rlen = sn_be16(buf + 3);
-    if (rlen < 4 || rlen > SN_TLS_MAX_RECORD) {
-        return SN_MALFORMED;
-    }
-    if (len < 5 + (sn_size)rlen) {
-        *need = 5 + (sn_size)rlen;
-        return SN_NEED_MORE;
-    }
-    const sn_u8 *p = buf + 5;
-    const sn_u8 *rend = p + rlen;
-    if (p[0] != 0x01) { /* ClientHello */
-        return SN_MALFORMED;
-    }
-    sn_u32 hlen = sn_be24(p + 1);
-    p += 4;
-    if ((sn_size)hlen > (sn_size)(rend - p)) {
-        /* ClientHello split across several TLS records. Not reassembled here:
-         * report "no visible name" and let the address rule decide. */
-        return SN_OK;
-    }
+    const sn_u8 *p = buf + 5 + 4;
+    sn_u32 hlen = (sn_u32)(hs_len - 4);
     const sn_u8 *end = p + hlen;
 
     /* legacy_version(2) + random(32) */
@@ -543,4 +570,169 @@ sn_result sn_parse_http_status(const sn_u8 *buf, sn_size len, int *status) {
     }
     *status = (buf[9] - '0') * 100 + (buf[10] - '0') * 10 + (buf[11] - '0');
     return SN_OK;
+}
+
+/* ------------------------------------------------------------- chunked -- */
+
+enum {
+    SN_CK_SIZE = 0,   /* hex digits */
+    SN_CK_EXT,        /* ";ext..." until CR */
+    SN_CK_SIZE_LF,    /* LF after the size line */
+    SN_CK_DATA,       /* chunk bytes */
+    SN_CK_DATA_CR,
+    SN_CK_DATA_LF,
+    SN_CK_TRAILER_START,
+    SN_CK_TRAILER,    /* a trailer field line until CR */
+    SN_CK_TRAILER_LF,
+    SN_CK_FINAL_LF,
+    SN_CK_DONE
+};
+
+#define SN_CK_MAX_DIGITS 15u
+#define SN_CK_MAX_EXT 256u
+#define SN_CK_MAX_TRAILERS 8192u
+
+void sn_chunk_init(sn_chunk_state *cs) {
+    cs->st = SN_CK_SIZE;
+    cs->remaining = 0;
+    cs->digits = 0;
+    cs->linelen = 0;
+    cs->trailer_total = 0;
+}
+
+static int sn_hex(sn_u8 c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+sn_result sn_chunk_consume(sn_chunk_state *cs, const sn_u8 *buf, sn_size len, sn_size *used) {
+    sn_size i = 0;
+    *used = 0;
+    while (i < len) {
+        sn_u8 c = buf[i];
+        switch (cs->st) {
+        case SN_CK_SIZE: {
+            int h = sn_hex(c);
+            if (h >= 0) {
+                if (++cs->digits > SN_CK_MAX_DIGITS) {
+                    return SN_MALFORMED;
+                }
+                cs->remaining = (cs->remaining << 4) | (sn_u64)h;
+            } else if (cs->digits == 0) {
+                return SN_MALFORMED;
+            } else if (c == ';') {
+                cs->st = SN_CK_EXT;
+                cs->linelen = 0;
+            } else if (c == '\r') {
+                cs->st = SN_CK_SIZE_LF;
+            } else {
+                return SN_MALFORMED; /* no whitespace or bare LF tolerated */
+            }
+            i++;
+            break;
+        }
+        case SN_CK_EXT:
+            if (c == '\r') {
+                cs->st = SN_CK_SIZE_LF;
+            } else if (c == '\n' || c == 0 || ++cs->linelen > SN_CK_MAX_EXT) {
+                return SN_MALFORMED;
+            }
+            i++;
+            break;
+        case SN_CK_SIZE_LF:
+            if (c != '\n') {
+                return SN_MALFORMED;
+            }
+            i++;
+            cs->digits = 0;
+            cs->st = cs->remaining == 0 ? SN_CK_TRAILER_START : SN_CK_DATA;
+            break;
+        case SN_CK_DATA: {
+            sn_size n = len - i;
+            if ((sn_u64)n > cs->remaining) {
+                n = (sn_size)cs->remaining;
+            }
+            cs->remaining -= n;
+            i += n;
+            if (cs->remaining == 0) {
+                cs->st = SN_CK_DATA_CR;
+            }
+            break;
+        }
+        case SN_CK_DATA_CR:
+            if (c != '\r') {
+                return SN_MALFORMED;
+            }
+            cs->st = SN_CK_DATA_LF;
+            i++;
+            break;
+        case SN_CK_DATA_LF:
+            if (c != '\n') {
+                return SN_MALFORMED;
+            }
+            cs->st = SN_CK_SIZE;
+            i++;
+            break;
+        case SN_CK_TRAILER_START:
+            if (c == '\r') {
+                cs->st = SN_CK_FINAL_LF;
+            } else if (c == '\n' || c == ' ' || c == '\t') {
+                return SN_MALFORMED;
+            } else {
+                cs->st = SN_CK_TRAILER;
+                if (++cs->trailer_total > SN_CK_MAX_TRAILERS) {
+                    return SN_MALFORMED;
+                }
+            }
+            i++;
+            break;
+        case SN_CK_TRAILER:
+            if (c == '\r') {
+                cs->st = SN_CK_TRAILER_LF;
+            } else if (c == '\n' || c == 0 || ++cs->trailer_total > SN_CK_MAX_TRAILERS) {
+                return SN_MALFORMED;
+            }
+            i++;
+            break;
+        case SN_CK_TRAILER_LF:
+            if (c != '\n') {
+                return SN_MALFORMED;
+            }
+            cs->st = SN_CK_TRAILER_START;
+            i++;
+            break;
+        case SN_CK_FINAL_LF:
+            if (c != '\n') {
+                return SN_MALFORMED;
+            }
+            i++;
+            cs->st = SN_CK_DONE;
+            *used = i;
+            return SN_OK;
+        default:
+            return SN_MALFORMED;
+        }
+    }
+    *used = i;
+    return SN_NEED_MORE;
+}
+
+sn_u64 sn_chunk_data_left(const sn_chunk_state *cs) { return cs->st == SN_CK_DATA ? cs->remaining : 0; }
+
+void sn_chunk_skip(sn_chunk_state *cs, sn_u64 n) {
+    if (cs->st != SN_CK_DATA || n > cs->remaining) {
+        return;
+    }
+    cs->remaining -= n;
+    if (cs->remaining == 0) {
+        cs->st = SN_CK_DATA_CR;
+    }
 }

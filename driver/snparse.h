@@ -40,7 +40,13 @@ typedef enum _sn_result {
  * lower-cased, or "" when the hello carries no SNI. On SN_NEED_MORE, *need
  * is the total number of bytes required (record header + record length).
  */
-sn_result sn_parse_tls_sni(const sn_u8 *buf, sn_size len, char name[SN_MAX_NAME + 1], sn_size *need);
+/*
+ * Reads the SNI host name from the ClientHello at the start of buf.
+ * The handshake may be split across several TLS records (RFC 8446 5.1); the
+ * records are joined IN PLACE, so buf is modified. On SN_NEED_MORE, *need is
+ * the total stream length required. SN_OK with name[0] == 0 = no SNI.
+ */
+sn_result sn_parse_tls_sni(sn_u8 *buf, sn_size len, char name[SN_MAX_NAME + 1], sn_size *need);
 
 typedef enum _sn_http_kind {
     SN_HTTP_ORIGIN = 0,   /* GET /path HTTP/1.1 (target from Host:) */
@@ -76,6 +82,27 @@ sn_result sn_parse_http_status(const sn_u8 *buf, sn_size len, int *status);
  * (one or more labels in front of example.com; never example.com itself).
  * Both sides are compared case-insensitively; a trailing dot is ignored.
  */
+/*
+ * Incremental HTTP/1.1 chunked body framing (RFC 9112 7.1). Feed body bytes
+ * as they arrive; *used reports how many were consumed. SN_OK = the body
+ * (last chunk + trailers + final CRLF) ended inside this call; SN_NEED_MORE =
+ * all bytes consumed, body continues; SN_MALFORMED = invalid framing.
+ */
+typedef struct _sn_chunk_state {
+    int st;
+    sn_u64 remaining;
+    sn_u32 digits;
+    sn_u32 linelen;
+    sn_u32 trailer_total;
+} sn_chunk_state;
+
+void sn_chunk_init(sn_chunk_state *cs);
+sn_result sn_chunk_consume(sn_chunk_state *cs, const sn_u8 *buf, sn_size len, sn_size *used);
+/* Chunk payload bytes that can be passed without looking at them (0 outside chunk data). */
+sn_u64 sn_chunk_data_left(const sn_chunk_state *cs);
+/* Marks n (<= sn_chunk_data_left) payload bytes as passed. */
+void sn_chunk_skip(sn_chunk_state *cs, sn_u64 n);
+
 int sn_name_matches(const char *pattern, const char *name);
 
 /* Copies src (up to SN_MAX_NAME) lower-cased, dropping one trailing dot. */

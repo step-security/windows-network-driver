@@ -88,7 +88,11 @@ func (c *Client) Version() (uint32, error) {
 
 // SetConfig sets mode, flags, lease and the client's own PID (always allowed).
 func (c *Client) SetConfig(cfg Config) error {
-	_, err := c.ioctl(ioctlSetConfig, encodeConfig(cfg), nil)
+	b, err := encodeConfig(cfg)
+	if err != nil {
+		return err
+	}
+	_, err = c.ioctl(ioctlSetConfig, b, nil)
 	return err
 }
 

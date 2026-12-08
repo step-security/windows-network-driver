@@ -99,8 +99,11 @@ func Unload() error {
 	}
 	defer m.Disconnect()
 	s, err := m.OpenService(ServiceName)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return nil // never installed: nothing to stop
+	}
 	if err != nil {
-		return nil
+		return fmt.Errorf("stepnet: open driver service: %w", err)
 	}
 	defer s.Close()
 	return stopAndWait(s)

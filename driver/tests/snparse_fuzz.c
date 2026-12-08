@@ -30,6 +30,28 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (r == SN_OK && strlen(name) > SN_MAX_NAME) {
         abort();
     }
+    if (r == SN_NEED_MORE && need <= size) {
+        abort(); /* must ask for more than it has */
+    }
+    memcpy(buf, data, size); /* the TLS parser edits in place */
+    {
+        sn_chunk_state cs;
+        sn_size used = 0, total = 0;
+        sn_chunk_init(&cs);
+        size_t half = size / 3;
+        r = sn_chunk_consume(&cs, buf, half, &used);
+        total += used;
+        if (used > half) {
+            abort();
+        }
+        if (r == SN_NEED_MORE) {
+            r = sn_chunk_consume(&cs, buf + half, size - half, &used);
+            total += used;
+        }
+        if (total > size) {
+            abort();
+        }
+    }
     r = sn_parse_http_request(buf, size, 8192, &req);
     if (r == SN_OK) {
         if (strlen(req.host) > SN_MAX_NAME || req.header_len > size) {
@@ -61,6 +83,7 @@ static const char *seeds[] = {
     "POST /x HTTP/1.1\r\nHost: a.example\r\nContent-Length: 4\r\n\r\nabcd",
     "HTTP/1.1 200 Connection established\r\n\r\n",
     "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+    "4\r\nWiki\r\n5;e=1\r\npedia\r\n0\r\nT: 1\r\n\r\n",
 };
 
 int main(int argc, char **argv) {
@@ -72,11 +95,11 @@ int main(int argc, char **argv) {
     static const uint8_t hello_hdr[] = {0x16, 0x03, 0x01, 0x00, 0x40, 0x01, 0x00, 0x00, 0x3c, 0x03, 0x03};
     for (unsigned long i = 0; i < iters; i++) {
         size_t n;
-        int pick = rand() % 7;
-        if (pick < 5) {
+        int pick = rand() % 8;
+        if (pick < 6) {
             n = strlen(seeds[pick]);
             memcpy(buf, seeds[pick], n);
-        } else if (pick == 5) {
+        } else if (pick == 6) {
             n = sizeof(hello_hdr) + 64;
             memcpy(buf, hello_hdr, sizeof(hello_hdr));
             for (size_t k = sizeof(hello_hdr); k < n; k++) {

@@ -27,7 +27,7 @@ func TestIoctlCodes(t *testing.T) {
 
 func TestEncodeRules(t *testing.T) {
 	b, err := encodeRules([]Rule{
-		{Prefix: netip.MustParsePrefix("10.1.2.3/32"), Port: 443, Protocol: 6},
+		{Prefix: netip.MustParsePrefix("10.1.2.3/32"), Port: 443, Protocol: 6, IPOnly: true},
 		{Prefix: netip.MustParsePrefix("2001:db8::/32"), Block: true},
 		{Prefix: netip.MustParsePrefix("::ffff:1.2.3.4/128")},
 	})
@@ -39,11 +39,11 @@ func TestEncodeRules(t *testing.T) {
 	}
 	r0 := b[:24]
 	if binary.LittleEndian.Uint16(r0[0:]) != familyV4 || r0[2] != 32 || r0[3] != ruleAllow ||
-		binary.LittleEndian.Uint16(r0[4:]) != 443 || r0[8] != 10 || r0[11] != 3 {
+		binary.LittleEndian.Uint16(r0[4:]) != 443 || r0[6] != 6 || r0[7] != ruleFlagIPOnly || r0[8] != 10 || r0[11] != 3 {
 		t.Fatalf("rule0 % x", r0)
 	}
 	r1 := b[24:48]
-	if binary.LittleEndian.Uint16(r1[0:]) != familyV6 || r1[2] != 32 || r1[3] != ruleBlock || r1[8] != 0x20 {
+	if binary.LittleEndian.Uint16(r1[0:]) != familyV6 || r1[2] != 32 || r1[3] != ruleBlock || r1[7] != 0 || r1[8] != 0x20 {
 		t.Fatalf("rule1 % x", r1)
 	}
 	r2 := b[48:]
@@ -82,5 +82,29 @@ func TestDecodeEvents(t *testing.T) {
 		e.Remote != netip.MustParseAddrPort("[2001:db8::5]:3128") || e.TargetPort != 443 ||
 		!e.Time.Equal(time.Unix(1_700_000_000, 0)) || e.Seq != 7 {
 		t.Fatalf("decoded %+v", e)
+	}
+}
+
+func TestEncodeConfigValidation(t *testing.T) {
+	for _, l := range []time.Duration{-time.Second, time.Microsecond, maxLease + time.Millisecond} {
+		if _, err := encodeConfig(Config{Lease: l}); err == nil {
+			t.Errorf("lease %v accepted", l)
+		}
+	}
+	b, err := encodeConfig(Config{Mode: ModeAllowlist, Lease: 15 * time.Second, AgentPID: 7})
+	if err != nil || binary.LittleEndian.Uint32(b[0:]) != ProtocolVersion || binary.LittleEndian.Uint32(b[12:]) != 15000 {
+		t.Fatalf("config % x err %v", b, err)
+	}
+	if _, err := encodeConfig(Config{Mode: 9}); err == nil {
+		t.Error("unknown mode accepted")
+	}
+}
+
+func TestEncodeProxiesValidation(t *testing.T) {
+	if _, err := encodeProxies([]netip.AddrPort{{}}); err == nil {
+		t.Error("zero AddrPort accepted")
+	}
+	if _, err := encodeProxies([]netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:0")}); err == nil {
+		t.Error("port 0 accepted")
 	}
 }

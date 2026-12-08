@@ -18,7 +18,7 @@ import (
 )
 
 // ProtocolVersion must equal STEPNET_PROTOCOL_VERSION in stepnet_shared.h.
-const ProtocolVersion = 1
+const ProtocolVersion = 2
 
 // DevicePath is the user-mode path of the driver's control device.
 const DevicePath = `\\.\StepNet`
@@ -60,6 +60,8 @@ const (
 	ruleAllow = 1
 	ruleBlock = 2
 
+	ruleFlagIPOnly = 0x1
+
 	MaxRules   = 16384
 	MaxNames   = 4096
 	MaxProxies = 16
@@ -84,6 +86,8 @@ const (
 	ReasonProxy        = 6
 	ReasonLeaseExpired = 7
 	ReasonNameAllowed  = 8
+	ReasonCapacity     = 9  // inspection needed but no capacity / memory
+	ReasonNoName       = 10 // inspected flow carried no readable name
 
 	NameNone          = 0
 	NameTLSSNI        = 1
@@ -115,6 +119,10 @@ type Rule struct {
 	Port     uint16       // 0 = any
 	Protocol uint8        // 6 TCP, 17 UDP, 0 = any
 	Block    bool         // false = allow
+	// IPOnly marks an explicit IP/CIDR allow rule: 443/80 flows to it need no
+	// name. Leave it false for addresses learned by resolving an allowed name:
+	// with FlagCheckNames those flows must carry an allowed TLS SNI / HTTP Host.
+	IPOnly bool
 }
 
 type wireRule struct {
@@ -122,7 +130,8 @@ type wireRule struct {
 	PrefixLen uint8
 	Action    uint8
 	Port      uint16
-	Protocol  uint16
+	Protocol  uint8
+	Flags     uint8
 	Addr      [16]byte
 }
 
@@ -206,14 +215,23 @@ func encode(v any) []byte {
 	return b.Bytes()
 }
 
-func encodeConfig(c Config) []byte {
+// maxLease is the largest lease the driver can represent (uint32 milliseconds).
+const maxLease = time.Duration(1<<32-1) * time.Millisecond
+
+func encodeConfig(c Config) ([]byte, error) {
+	if c.Lease < 0 || (c.Lease > 0 && c.Lease < time.Millisecond) || c.Lease > maxLease {
+		return nil, fmt.Errorf("stepnet: lease %v out of range (0 = none, else 1ms..%v)", c.Lease, maxLease)
+	}
+	if c.Mode > ModeDenylist {
+		return nil, fmt.Errorf("stepnet: unknown mode %d", c.Mode)
+	}
 	return encode(wireConfig{
 		Version:  ProtocolVersion,
 		Mode:     uint32(c.Mode),
 		Flags:    c.Flags,
 		LeaseMs:  uint32(c.Lease / time.Millisecond),
 		AgentPid: uint64(c.AgentPID),
-	})
+	}), nil
 }
 
 func encodeRules(rules []Rule) ([]byte, error) {
@@ -224,9 +242,12 @@ func encodeRules(rules []Rule) ([]byte, error) {
 		}
 		p := r.Prefix.Masked()
 		a := p.Addr().Unmap()
-		w := wireRule{PrefixLen: uint8(p.Bits()), Port: r.Port, Protocol: uint16(r.Protocol), Action: ruleAllow}
+		w := wireRule{PrefixLen: uint8(p.Bits()), Port: r.Port, Protocol: r.Protocol, Action: ruleAllow}
 		if r.Block {
 			w.Action = ruleBlock
+		}
+		if r.IPOnly && !r.Block {
+			w.Flags = ruleFlagIPOnly
 		}
 		if a.Is4() {
 			w.Family = familyV4
@@ -277,6 +298,9 @@ func encodeProxies(proxies []netip.AddrPort) ([]byte, error) {
 	}
 	out := make([]wireProxy, 0, len(proxies))
 	for _, p := range proxies {
+		if !p.IsValid() || p.Port() == 0 {
+			return nil, fmt.Errorf("stepnet: invalid proxy endpoint %v", p)
+		}
 		a := p.Addr().Unmap()
 		w := wireProxy{Port: p.Port()}
 		if a.Is4() {
