@@ -736,3 +736,216 @@ void sn_chunk_skip(sn_chunk_state *cs, sn_u64 n) {
         cs->st = SN_CK_DATA_CR;
     }
 }
+
+/* ------------------------------------------------------------------ DNS -- */
+
+sn_result sn_parse_dns_query(const sn_u8 *msg, sn_size len, char name[SN_MAX_NAME + 1], sn_u16 *qtype,
+                             sn_size *question_end) {
+    name[0] = 0;
+    *qtype = 0;
+    *question_end = 0;
+    if (len < 12) {
+        return SN_MALFORMED;
+    }
+    if ((msg[2] & 0x80) != 0 || (msg[2] & 0x78) != 0) {
+        return SN_NOT_MATCH; /* a response, or not a standard query */
+    }
+    if (sn_be16(msg + 4) != 1) {
+        return SN_NOT_MATCH; /* zero or several questions: nobody sends that */
+    }
+    sn_size off = 12;
+    sn_size out = 0;
+    for (;;) {
+        if (off >= len) {
+            return SN_MALFORMED;
+        }
+        sn_u8 l = msg[off++];
+        if (l == 0) {
+            break;
+        }
+        if ((l & 0xC0) != 0) {
+            return SN_NOT_MATCH; /* compression pointer / extended label in a question */
+        }
+        if (off + l > len) {
+            return SN_MALFORMED;
+        }
+        if (out + (out ? 1u : 0u) + l > 253) {
+            return SN_MALFORMED;
+        }
+        if (out) {
+            name[out++] = '.';
+        }
+        for (sn_u8 i = 0; i < l; i++) {
+            sn_u8 c = msg[off + i];
+            if (c == '.' || c == 0) {
+                return SN_NOT_MATCH; /* not the name it would look like as text */
+            }
+            name[out++] = (char)sn_lower(c);
+        }
+        off += l;
+    }
+    name[out] = 0;
+    if (off + 4 > len) {
+        return SN_MALFORMED;
+    }
+    *qtype = (sn_u16)sn_be16(msg + off);
+    *question_end = off + 4;
+    return SN_OK;
+}
+
+sn_size sn_build_dns_nxdomain(const sn_u8 *query, sn_size question_end, sn_u8 *out, sn_size cap) {
+    if (question_end < 12 + 1 + 4 || question_end > cap) {
+        return 0;
+    }
+    for (sn_size i = 0; i < question_end; i++) {
+        out[i] = query[i];
+    }
+    out[2] = (sn_u8)(0x80 | (query[2] & 0x79)); /* QR, opcode, RD kept; AA, TC cleared */
+    out[3] = (sn_u8)(0x83 | (query[3] & 0x10)); /* RA, CD kept, RCODE = 3 (NXDOMAIN); no SOA, so
+                                                   nothing is negative-cached from it */
+    out[4] = 0;
+    out[5] = 1; /* QDCOUNT */
+    for (int i = 6; i < 12; i++) {
+        out[i] = 0; /* ANCOUNT, NSCOUNT, ARCOUNT */
+    }
+    return question_end;
+}
+
+/* ----------------------------------------------------------- name table -- */
+
+static sn_u32 sn_hash(const char *s, sn_size n, int wild) {
+    sn_u32 h = 2166136261u ^ (wild ? 0x5bd1e995u : 0u);
+    for (sn_size i = 0; i < n; i++) {
+        h ^= (sn_u8)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+sn_u32 sn_nametab_buckets(sn_u32 n) {
+    sn_u32 b = 16;
+    while (b < 2 * n && b < 0x40000000u) {
+        b <<= 1;
+    }
+    return b;
+}
+
+int sn_name_entry_valid(const sn_name_entry *e) {
+    if (e->len == 0 || e->len > 253 + 2 || e->name[e->len] != 0 || e->action > SN_ACT_EXEMPT ||
+        (e->flags & ~SN_NAME_FLAG_GLOBAL) != 0 || e->reserved != 0) {
+        return 0;
+    }
+    sn_size i = 0;
+    if (e->len >= 2 && e->name[0] == '*' && e->name[1] == '.') {
+        i = 2;
+        if (e->len == 2) {
+            return 0;
+        }
+    }
+    if (e->name[i] == '.' || e->name[e->len - 1] == '.') {
+        return 0;
+    }
+    for (; i < e->len; i++) {
+        sn_u8 c = (sn_u8)e->name[i];
+        int ok = (c >= 'a' && c <= 'z') || sn_is_digit(c) || c == '-' || c == '_' || c == '.' || c == ':';
+        if (!ok || (c == '.' && e->name[i + 1] == '.')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void sn_entry_key(const sn_name_entry *e, const char **k, sn_size *kl, int *wild) {
+    if (e->len >= 2 && e->name[0] == '*' && e->name[1] == '.') {
+        *k = e->name + 2;
+        *kl = e->len - 2u;
+        *wild = 1;
+    } else {
+        *k = e->name;
+        *kl = e->len;
+        *wild = 0;
+    }
+}
+
+void sn_nametab_build(sn_nametab *t, const sn_name_entry *e, sn_u32 n, sn_u32 *bucket, sn_u32 nbuckets, sn_u32 *next) {
+    t->e = e;
+    t->n = n;
+    t->bucket = bucket;
+    t->next = next;
+    t->mask = nbuckets - 1;
+    t->deny = 0;
+    for (sn_u32 i = 0; i < nbuckets; i++) {
+        bucket[i] = 0;
+    }
+    /* insert in reverse so each chain lists entries in their original order */
+    for (sn_u32 j = n; j > 0; j--) {
+        sn_u32 i = j - 1;
+        const char *k;
+        sn_size kl;
+        int wild;
+        sn_entry_key(&e[i], &k, &kl, &wild);
+        sn_u32 b = sn_hash(k, kl, wild) & t->mask;
+        next[i] = bucket[b];
+        bucket[b] = i + 1;
+        if (e[i].action == SN_ACT_BLOCK || e[i].action == SN_ACT_AUDIT) {
+            t->deny++;
+        }
+    }
+}
+
+static int sn_rank(sn_u8 action, sn_u8 flags) {
+    switch (action) {
+    case SN_ACT_EXEMPT:
+        return 4;
+    case SN_ACT_BLOCK:
+        return (flags & SN_NAME_FLAG_GLOBAL) ? 3 : 2;
+    case SN_ACT_AUDIT:
+        return 1;
+    }
+    return 0;
+}
+
+static void sn_lookup_key(const sn_nametab *t, const char *k, sn_size kl, int wild, sn_u16 port, sn_name_match *m) {
+    sn_u32 i = t->bucket[sn_hash(k, kl, wild) & t->mask];
+    while (i != 0) {
+        const sn_name_entry *e = &t->e[i - 1];
+        i = t->next[i - 1];
+        const char *ek;
+        sn_size ekl;
+        int ew;
+        sn_entry_key(e, &ek, &ekl, &ew);
+        if (ew != wild || ekl != kl || !sn_ieq((const sn_u8 *)k, ek, kl)) {
+            continue;
+        }
+        if (e->port != 0 && e->port != port) {
+            continue;
+        }
+        if (e->action == SN_ACT_ALLOW) {
+            m->allow = 1;
+            continue;
+        }
+        if (!m->found || sn_rank(e->action, e->flags) > sn_rank(m->action, m->flags)) {
+            m->found = 1;
+            m->action = e->action;
+            m->flags = e->flags;
+        }
+    }
+}
+
+void sn_nametab_lookup(const sn_nametab *t, const char *name, sn_u16 port, sn_name_match *m) {
+    m->allow = 0;
+    m->action = SN_ACT_ALLOW;
+    m->flags = 0;
+    m->found = 0;
+    if (t == 0 || t->n == 0 || name == 0 || name[0] == 0) {
+        return;
+    }
+    sn_size nl = sn_strlen(name);
+    sn_lookup_key(t, name, nl, 0, port, m);
+    /* proper suffixes, for "*." entries: b.example.com, example.com, com */
+    for (sn_size i = 0; i < nl; i++) {
+        if (name[i] == '.' && i + 1 < nl) {
+            sn_lookup_key(t, name + i + 1, nl - i - 1, 1, port, m);
+        }
+    }
+}

@@ -259,11 +259,191 @@ static void test_names(void) {
     CHECK(!sn_name_matches("", "a"));
 }
 
+/* DNS query for name/qtype with a 0x1234 id; returns its length. */
+static size_t make_query(unsigned char *out, const char *name, unsigned qtype, int edns) {
+    size_t n = 0;
+    unsigned char hdr[12] = {0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, (unsigned char)(edns ? 1 : 0)};
+    memcpy(out, hdr, 12);
+    n = 12;
+    const char *p = name;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        size_t l = dot ? (size_t)(dot - p) : strlen(p);
+        out[n++] = (unsigned char)l;
+        memcpy(out + n, p, l);
+        n += l;
+        p += l;
+        if (*p == '.') {
+            p++;
+        }
+    }
+    out[n++] = 0;
+    out[n++] = (unsigned char)(qtype >> 8);
+    out[n++] = (unsigned char)qtype;
+    out[n++] = 0;
+    out[n++] = 1; /* IN */
+    if (edns) {
+        unsigned char opt[11] = {0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0};
+        memcpy(out + n, opt, sizeof(opt));
+        n += sizeof(opt);
+    }
+    return n;
+}
+
+static void test_dns(void) {
+    unsigned char q[600], r[600];
+    char name[SN_MAX_NAME + 1];
+    sn_u16 qtype;
+    sn_size qend;
+    size_t n = make_query(q, "Evil.Example.COM", 1, 1);
+    CHECK(sn_parse_dns_query(q, n, name, &qtype, &qend) == SN_OK);
+    CHECK(strcmp(name, "evil.example.com") == 0 && qtype == 1);
+    CHECK(qend == n - 11); /* EDNS OPT record after the question */
+    sn_size rl = sn_build_dns_nxdomain(q, qend, r, sizeof(r));
+    CHECK(rl == qend);
+    CHECK(r[0] == 0x12 && r[1] == 0x34);          /* same id */
+    CHECK(r[2] == 0x81 && r[3] == 0x83);          /* QR + RD, RA + NXDOMAIN */
+    CHECK(r[5] == 1 && r[7] == 0 && r[9] == 0 && r[11] == 0);
+    CHECK(memcmp(r + 12, q + 12, qend - 12) == 0); /* question copied */
+    CHECK(sn_build_dns_nxdomain(q, qend, r, qend - 1) == 0);
+
+    n = make_query(q, "a.b", 28, 0);
+    for (size_t m = 0; m < n; m++) {
+        CHECK(sn_parse_dns_query(q, m, name, &qtype, &qend) == SN_MALFORMED); /* every truncation */
+    }
+    CHECK(sn_parse_dns_query(q, n, name, &qtype, &qend) == SN_OK && qtype == 28);
+
+    q[2] |= 0x80; /* a response */
+    CHECK(sn_parse_dns_query(q, n, name, &qtype, &qend) == SN_NOT_MATCH);
+    q[2] = 0x01;
+    q[5] = 2; /* two questions */
+    CHECK(sn_parse_dns_query(q, n, name, &qtype, &qend) == SN_NOT_MATCH);
+    q[5] = 1;
+    q[2] = 0x28; /* opcode 5 (UPDATE) */
+    CHECK(sn_parse_dns_query(q, n, name, &qtype, &qend) == SN_NOT_MATCH);
+
+    /* a label containing '.' is not rendered as two labels */
+    unsigned char dotted[] = {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 8, 'e', 'v', 'i', 'l', '.', 'c', 'o', 'm', 0, 0, 1, 0, 1};
+    CHECK(sn_parse_dns_query(dotted, sizeof(dotted), name, &qtype, &qend) == SN_NOT_MATCH);
+    /* compression pointer in the question */
+    unsigned char ptr[] = {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 12, 0, 1, 0, 1};
+    CHECK(sn_parse_dns_query(ptr, sizeof(ptr), name, &qtype, &qend) == SN_NOT_MATCH);
+    /* root name */
+    unsigned char root[] = {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1};
+    CHECK(sn_parse_dns_query(root, sizeof(root), name, &qtype, &qend) == SN_OK && name[0] == 0);
+    /* name over 253 characters */
+    unsigned char lng[400] = {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0};
+    size_t o = 12;
+    for (int i = 0; i < 5; i++) {
+        lng[o++] = 63;
+        memset(lng + o, 'a', 63);
+        o += 63;
+    }
+    lng[o++] = 0;
+    lng[o++] = 0;
+    lng[o++] = 1;
+    lng[o++] = 0;
+    lng[o++] = 1;
+    CHECK(sn_parse_dns_query(lng, o, name, &qtype, &qend) == SN_MALFORMED);
+}
+
+static sn_name_entry entry(const char *name, sn_u8 action, sn_u8 flags, sn_u16 port) {
+    sn_name_entry e;
+    memset(&e, 0, sizeof(e));
+    e.port = port;
+    e.action = action;
+    e.flags = flags;
+    e.len = (sn_u16)strlen(name);
+    memcpy(e.name, name, e.len);
+    return e;
+}
+
+static void test_nametab(void) {
+    sn_name_entry e[8];
+    e[0] = entry("*.evil.com", SN_ACT_BLOCK, 0, 0);
+    e[1] = entry("ok.evil.com", SN_ACT_EXEMPT, 0, 0);
+    e[2] = entry("watch.com", SN_ACT_AUDIT, 0, 0);
+    e[3] = entry("watch.com", SN_ACT_BLOCK, SN_NAME_FLAG_GLOBAL, 0);
+    e[4] = entry("github.com", SN_ACT_ALLOW, 0, 443);
+    e[5] = entry("*.github.com", SN_ACT_ALLOW, 0, 0);
+    e[6] = entry("portonly.com", SN_ACT_BLOCK, 0, 8443);
+    e[7] = entry("*.a.b.c", SN_ACT_AUDIT, 0, 0);
+    for (int i = 0; i < 8; i++) {
+        CHECK(sn_name_entry_valid(&e[i]));
+    }
+    sn_u32 nb = sn_nametab_buckets(8), bucket[64], next[8];
+    CHECK(nb == 16);
+    sn_nametab t;
+    sn_nametab_build(&t, e, 8, bucket, nb, next);
+    CHECK(t.deny == 5);
+    sn_name_match m;
+    sn_nametab_lookup(&t, "x.evil.com", 0, &m);
+    CHECK(m.found && m.action == SN_ACT_BLOCK);
+    sn_nametab_lookup(&t, "evil.com", 0, &m); /* wildcard never matches the apex */
+    CHECK(!m.found);
+    sn_nametab_lookup(&t, "ok.evil.com", 0, &m); /* exempt beats block */
+    CHECK(m.found && m.action == SN_ACT_EXEMPT);
+    sn_nametab_lookup(&t, "watch.com", 0, &m); /* global block beats audit */
+    CHECK(m.found && m.action == SN_ACT_BLOCK && (m.flags & SN_NAME_FLAG_GLOBAL));
+    sn_nametab_lookup(&t, "github.com", 443, &m);
+    CHECK(m.allow && !m.found);
+    sn_nametab_lookup(&t, "github.com", 80, &m);
+    CHECK(!m.allow);
+    sn_nametab_lookup(&t, "api.github.com", 80, &m);
+    CHECK(m.allow);
+    sn_nametab_lookup(&t, "portonly.com", 8443, &m);
+    CHECK(m.found);
+    sn_nametab_lookup(&t, "portonly.com", 0, &m); /* DNS: only any-port entries */
+    CHECK(!m.found);
+    sn_nametab_lookup(&t, "z.y.a.b.c", 0, &m);
+    CHECK(m.found && m.action == SN_ACT_AUDIT);
+    sn_nametab_lookup(&t, "a.b.c", 0, &m);
+    CHECK(!m.found);
+    sn_nametab_lookup(&t, "", 0, &m);
+    CHECK(!m.found && !m.allow);
+
+    sn_name_entry bad = entry("Evil.com", SN_ACT_BLOCK, 0, 0);
+    CHECK(!sn_name_entry_valid(&bad));
+    bad = entry("a.*.com", SN_ACT_BLOCK, 0, 0);
+    CHECK(!sn_name_entry_valid(&bad));
+    bad = entry("*.", SN_ACT_BLOCK, 0, 0);
+    CHECK(!sn_name_entry_valid(&bad));
+    bad = entry("a..com", SN_ACT_BLOCK, 0, 0);
+    CHECK(!sn_name_entry_valid(&bad));
+    bad = entry("evil.com.", SN_ACT_BLOCK, 0, 0);
+    CHECK(!sn_name_entry_valid(&bad));
+    bad = entry("evil.com", 9, 0, 0);
+    CHECK(!sn_name_entry_valid(&bad));
+
+    /* many entries hashing into the same table */
+    static sn_name_entry big[2000];
+    static sn_u32 bb[4096], bn[2000];
+    char buf[64];
+    for (int i = 0; i < 2000; i++) {
+        snprintf(buf, sizeof(buf), "host%d.example.net", i);
+        big[i] = entry(buf, (i % 2) ? SN_ACT_BLOCK : SN_ACT_AUDIT, 0, 0);
+    }
+    sn_u32 nbb = sn_nametab_buckets(2000);
+    CHECK(nbb == 4096);
+    sn_nametab_build(&t, big, 2000, bb, nbb, bn);
+    int ok = 1;
+    for (int i = 0; i < 2000; i++) {
+        snprintf(buf, sizeof(buf), "host%d.example.net", i);
+        sn_nametab_lookup(&t, buf, 0, &m);
+        ok &= m.found && m.action == ((i % 2) ? SN_ACT_BLOCK : SN_ACT_AUDIT);
+    }
+    CHECK(ok);
+    sn_nametab_lookup(&t, "host2000.example.net", 0, &m);
+    CHECK(!m.found);
+}
+
 int main(void) {
     test_tls();
     test_http();
     test_chunked();
     test_names();
+    test_dns();
+    test_nametab();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

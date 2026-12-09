@@ -52,6 +52,50 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             abort();
         }
     }
+    {
+        sn_u16 qtype;
+        sn_size qend;
+        uint8_t out[600];
+        r = sn_parse_dns_query(buf, size, name, &qtype, &qend);
+        if (r == SN_OK) {
+            if (strlen(name) > 253 || qend > size) {
+                abort();
+            }
+            sn_size rl = sn_build_dns_nxdomain(buf, qend, out, sizeof(out));
+            if (rl != 0 && (rl != qend || rl > sizeof(out))) {
+                abort();
+            }
+        }
+        /* name table over entries carved from the input */
+        sn_name_entry e[4];
+        sn_u32 bucket[16], next[4];
+        sn_u32 n = 0;
+        for (size_t off = 0; off + 6 <= size && n < 4; off += 40) {
+            memset(&e[n], 0, sizeof(e[n]));
+            size_t l = size - off - 6 < 30 ? size - off - 6 : 30;
+            e[n].action = (sn_u8)(buf[off] % 4);
+            e[n].flags = (sn_u8)(buf[off + 1] & 1);
+            e[n].port = (sn_u16)(buf[off + 2] % 3 == 0 ? 0 : 443);
+            memcpy(e[n].name, buf + off + 6, l);
+            e[n].name[l] = 0;
+            e[n].len = (sn_u16)strlen(e[n].name);
+            if (sn_name_entry_valid(&e[n])) {
+                n++;
+            }
+        }
+        sn_nametab t;
+        sn_nametab_build(&t, e, n, bucket, 16, next);
+        sn_name_match m;
+        if (r == SN_OK) {
+            sn_nametab_lookup(&t, name, 0, &m);
+        }
+        for (sn_u32 i = 0; i < n; i++) {
+            sn_nametab_lookup(&t, e[i].name[0] == '*' ? e[i].name + 2 : e[i].name, e[i].port, &m);
+            if (e[i].name[0] != '*' && e[i].action != SN_ACT_ALLOW && !m.found) {
+                abort(); /* every non-wildcard deny entry must find itself */
+            }
+        }
+    }
     r = sn_parse_http_request(buf, size, 8192, &req);
     if (r == SN_OK) {
         if (strlen(req.host) > SN_MAX_NAME || req.header_len > size) {

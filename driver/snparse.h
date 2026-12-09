@@ -108,4 +108,76 @@ int sn_name_matches(const char *pattern, const char *name);
 /* Copies src (up to SN_MAX_NAME) lower-cased, dropping one trailing dot. */
 void sn_normalize_name(const char *src, sn_size srclen, char dst[SN_MAX_NAME + 1]);
 
+/* ------------------------------------------------------------------ DNS -- */
+
+/*
+ * A standard DNS query (QR=0, OPCODE=0, QDCOUNT=1) at the start of msg (the
+ * UDP payload, or a TCP message without its 2-byte length). On SN_OK, name is
+ * the question name lower-cased without the trailing dot ("" for the root),
+ * *qtype the question type and *question_end the offset just past the
+ * question. SN_NOT_MATCH: a response, another opcode, several questions, or a
+ * label we will not render as text (a '.' or NUL inside a label). SN_MALFORMED:
+ * truncated or over the limits.
+ */
+sn_result sn_parse_dns_query(const sn_u8 *msg, sn_size len, char name[SN_MAX_NAME + 1], sn_u16 *qtype,
+                             sn_size *question_end);
+
+/*
+ * Writes an NXDOMAIN answer to the query (header + question copied, QR=1,
+ * RA=1, RCODE=3, no records) into out. Returns its length, or 0 if out is too
+ * small. question_end comes from sn_parse_dns_query.
+ */
+sn_size sn_build_dns_nxdomain(const sn_u8 *query, sn_size question_end, sn_u8 *out, sn_size cap);
+
+/* ----------------------------------------------------------- name table -- */
+
+/* actions (same values as STEPNET_NAME_*) */
+#define SN_ACT_ALLOW 0  /* allowlist name */
+#define SN_ACT_BLOCK 1
+#define SN_ACT_AUDIT 2
+#define SN_ACT_EXEMPT 3
+#define SN_NAME_FLAG_GLOBAL 0x1 /* from the global blocklist */
+
+/* Same layout as STEPNET_NAME (checked in stepnet.c). */
+typedef struct _sn_name_entry {
+    sn_u16 port;  /* 0 = any */
+    sn_u8 action; /* SN_ACT_* */
+    sn_u8 flags;  /* SN_NAME_FLAG_* */
+    sn_u16 len;   /* bytes in name, without NUL */
+    sn_u16 reserved;
+    char name[SN_MAX_NAME + 1]; /* "example.com" or "*.example.com", lower case, no trailing dot */
+} sn_name_entry;
+
+typedef struct _sn_nametab {
+    const sn_name_entry *e;
+    sn_u32 n;
+    sn_u32 *bucket; /* nbuckets heads: entry index + 1, 0 = empty */
+    sn_u32 *next;   /* n chain links: entry index + 1, 0 = end */
+    sn_u32 mask;    /* nbuckets - 1 */
+    sn_u32 deny;    /* entries with action BLOCK or AUDIT */
+} sn_nametab;
+
+/* Number of buckets to allocate for n entries (power of two, >= 2n, >= 16). */
+sn_u32 sn_nametab_buckets(sn_u32 n);
+
+/* Entry is well formed: len matches, lower-case host characters, '*.' only as a prefix, known action/flags. */
+int sn_name_entry_valid(const sn_name_entry *e);
+
+/* Builds the index over valid entries (the caller validated them). */
+void sn_nametab_build(sn_nametab *t, const sn_name_entry *e, sn_u32 n, sn_u32 *bucket, sn_u32 nbuckets, sn_u32 *next);
+
+typedef struct _sn_name_match {
+    int allow;    /* an ALLOW entry matched */
+    sn_u8 action; /* strongest of EXEMPT > BLOCK(global) > BLOCK > AUDIT; SN_ACT_ALLOW (0) when none */
+    sn_u8 flags;  /* flags of that entry */
+    int found;    /* action is set */
+} sn_name_match;
+
+/*
+ * Looks a normalized name up. An entry matches when its name is the name
+ * itself or "*." + one of its proper suffixes, and its port is 0 or equals
+ * port. port 0 (DNS) matches only port-0 entries.
+ */
+void sn_nametab_lookup(const sn_nametab *t, const char *name, sn_u16 port, sn_name_match *m);
+
 #endif

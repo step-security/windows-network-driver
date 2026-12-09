@@ -5,7 +5,8 @@
 //
 //	stepnetctl load C:\stepnet\stepnet.sys
 //	stepnetctl watch -mode allowlist -allow 10.0.0.0/8 -name github.com -name *.github.com -check-names -proxy 10.0.1.5:3128
-//	stepnetctl stats | reset | unload
+//	stepnetctl watch -mode denylist -inspect-dns -check-names -block-name *.example.org -audit-name example.net -exempt-name ok.example.org
+//	stepnetctl stats | reset | reauth | unload
 package main
 
 import (
@@ -50,7 +51,7 @@ func main() {
 			die(err)
 		}
 		fmt.Println("unloaded")
-	case "stats", "reset":
+	case "stats", "reset", "reauth":
 		c, err := stepnet.Open()
 		if err != nil {
 			die(err)
@@ -58,6 +59,11 @@ func main() {
 		defer c.Close()
 		if os.Args[1] == "reset" {
 			if err := c.Reset(); err != nil {
+				die(err)
+			}
+		}
+		if os.Args[1] == "reauth" {
+			if err := c.Reauthorize(); err != nil {
 				die(err)
 			}
 		}
@@ -78,7 +84,13 @@ func watch(args []string) {
 	mode := fs.String("mode", "observe", "observe | allowlist | denylist")
 	checkNames := fs.Bool("check-names", false, "allowlist: check SNI / Host on 443/80")
 	lease := fs.Duration("lease", 15*time.Second, "lease (0 = none)")
-	var allow, resolved, block, names, proxies multi
+	inspectDNS := fs.Bool("inspect-dns", false, "denylist: read DNS queries; blocked names get NXDOMAIN")
+	matchOnly := fs.Bool("match-events-only", false, "report only blocks and block/audit name matches")
+	var allow, resolved, block, names, proxies, blockNames, globalNames, auditNames, exemptNames multi
+	fs.Var(&blockNames, "block-name", "denylist: blocked name (repeatable)")
+	fs.Var(&globalNames, "global-name", "denylist: global-blocklist name (repeatable)")
+	fs.Var(&auditNames, "audit-name", "denylist: audited name (repeatable)")
+	fs.Var(&exemptNames, "exempt-name", "denylist: exempt name (repeatable)")
 	fs.Var(&allow, "allow", "explicit IP-only allow prefix[:port] (repeatable), e.g. 10.0.0.0/8 or 1.2.3.4/32:443")
 	fs.Var(&resolved, "allow-resolved", "allow prefix[:port] learned from a name: 443/80 need an allowed name (repeatable)")
 	fs.Var(&block, "block", "block prefix[:port] (repeatable)")
@@ -137,6 +149,18 @@ func watch(args []string) {
 	for _, n := range names {
 		ns = append(ns, stepnet.Name{Name: n})
 	}
+	for _, n := range blockNames {
+		ns = append(ns, stepnet.Name{Name: n, Action: stepnet.NameBlock})
+	}
+	for _, n := range globalNames {
+		ns = append(ns, stepnet.Name{Name: n, Action: stepnet.NameBlock, Global: true})
+	}
+	for _, n := range auditNames {
+		ns = append(ns, stepnet.Name{Name: n, Action: stepnet.NameAudit})
+	}
+	for _, n := range exemptNames {
+		ns = append(ns, stepnet.Name{Name: n, Action: stepnet.NameExempt})
+	}
 	if err := c.SetNames(ns); err != nil {
 		die(err)
 	}
@@ -146,6 +170,12 @@ func watch(args []string) {
 	var flags uint32
 	if *checkNames {
 		flags |= stepnet.FlagCheckNames
+	}
+	if *inspectDNS {
+		flags |= stepnet.FlagInspectDNS
+	}
+	if *matchOnly {
+		flags |= stepnet.FlagMatchEventsOnly
 	}
 	if err := c.SetConfig(stepnet.Config{Mode: m, Flags: flags, Lease: *lease, AgentPID: uint32(os.Getpid())}); err != nil {
 		die(err)

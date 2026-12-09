@@ -8,8 +8,13 @@
  *   ALE_FLOW_ESTABLISHED TCP flows we need to read (configured proxy; 443/80 when
  *                        name checks are on) get a small context.
  *   STREAM               reads the first bytes of those flows: TLS SNI, HTTP Host,
- *                        proxy CONNECT / absolute-form requests; allows the flow
- *                        (then steps aside) or drops it.
+ *                        proxy CONNECT / absolute-form requests, DNS over TCP;
+ *                        allows the flow (then steps aside) or drops it.
+ *   DATAGRAM_DATA        outbound UDP to port 53 (denylist + INSPECT_DNS): reads the
+ *                        query name; a blocked name is absorbed and answered with
+ *                        an NXDOMAIN injected on the receive path, so the resolver
+ *                        never sees the query. Other queries pass untouched to the
+ *                        server the system chose (split DNS keeps working).
  *
  * The client (agent.exe / firewall service) sends policy and reads events over
  * \\.\StepNet (SYSTEM only). The driver never waits for the client: verdicts use
@@ -49,10 +54,21 @@
 
 C_ASSERT(sizeof(STEPNET_CONFIG) == 24);
 C_ASSERT(sizeof(STEPNET_RULE) == 24);
-C_ASSERT(sizeof(STEPNET_NAME) == 260);
+C_ASSERT(sizeof(STEPNET_NAME) == 264);
+C_ASSERT(sizeof(STEPNET_NAME) == sizeof(sn_name_entry));
+C_ASSERT(FIELD_OFFSET(STEPNET_NAME, Action) == FIELD_OFFSET(sn_name_entry, action));
+C_ASSERT(FIELD_OFFSET(STEPNET_NAME, Len) == FIELD_OFFSET(sn_name_entry, len));
+C_ASSERT(FIELD_OFFSET(STEPNET_NAME, Name) == FIELD_OFFSET(sn_name_entry, name));
+C_ASSERT(STEPNET_NAME_ALLOW == SN_ACT_ALLOW && STEPNET_NAME_BLOCK == SN_ACT_BLOCK &&
+         STEPNET_NAME_AUDIT == SN_ACT_AUDIT && STEPNET_NAME_EXEMPT == SN_ACT_EXEMPT);
+C_ASSERT(STEPNET_NAME_FLAG_GLOBAL == SN_NAME_FLAG_GLOBAL);
 C_ASSERT(sizeof(STEPNET_PROXY) == 20);
 C_ASSERT(sizeof(STEPNET_EVENT) == 568);
-C_ASSERT(sizeof(STEPNET_STATS) == 56);
+C_ASSERT(sizeof(STEPNET_STATS) == 72);
+
+#define SN_ALL_FLAGS (STEPNET_FLAG_CHECK_NAMES | STEPNET_FLAG_INSPECT_DNS | STEPNET_FLAG_MATCH_EVENTS_ONLY)
+#define SN_DNS_PEEK 288 /* UDP header + DNS header + longest question */
+#define SN_NCALLOUTS 8
 
 /* {6c1b8f62-3d7e-4c3a-9a51-2f0d8b7e5a10} .. {...15} */
 DEFINE_GUID(SN_SUBLAYER, 0x6c1b8f62, 0x3d7e, 0x4c3a, 0x9a, 0x51, 0x2f, 0x0d, 0x8b, 0x7e, 0x5a, 0x10);
@@ -63,10 +79,12 @@ DEFINE_GUID(SN_CALLOUT_FLOW_V6, 0x6c1b8f62, 0x3d7e, 0x4c3a, 0x9a, 0x51, 0x2f, 0x
 DEFINE_GUID(SN_CALLOUT_STREAM_V4, 0x6c1b8f62, 0x3d7e, 0x4c3a, 0x9a, 0x51, 0x2f, 0x0d, 0x8b, 0x7e, 0x5a, 0x15);
 DEFINE_GUID(SN_CALLOUT_STREAM_V6, 0x6c1b8f62, 0x3d7e, 0x4c3a, 0x9a, 0x51, 0x2f, 0x0d, 0x8b, 0x7e, 0x5a, 0x16);
 DEFINE_GUID(SN_DEVICE_CLASS, 0x6c1b8f62, 0x3d7e, 0x4c3a, 0x9a, 0x51, 0x2f, 0x0d, 0x8b, 0x7e, 0x5a, 0x17);
+DEFINE_GUID(SN_CALLOUT_DGRAM_V4, 0x6c1b8f62, 0x3d7e, 0x4c3a, 0x9a, 0x51, 0x2f, 0x0d, 0x8b, 0x7e, 0x5a, 0x18);
+DEFINE_GUID(SN_CALLOUT_DGRAM_V6, 0x6c1b8f62, 0x3d7e, 0x4c3a, 0x9a, 0x51, 0x2f, 0x0d, 0x8b, 0x7e, 0x5a, 0x19);
 
 /* ------------------------------------------------------------- state ---- */
 
-typedef enum _SN_KIND { SN_KIND_TLS = 1, SN_KIND_HTTP = 2, SN_KIND_PROXY = 3 } SN_KIND;
+typedef enum _SN_KIND { SN_KIND_TLS = 1, SN_KIND_HTTP = 2, SN_KIND_PROXY = 3, SN_KIND_DNS = 4 } SN_KIND;
 typedef enum _SN_STATE { SN_ST_REQUEST = 0, SN_ST_WAIT_RESPONSE = 1, SN_ST_DONE = 2 } SN_STATE;
 
 typedef struct _SN_FLOW {
@@ -88,13 +106,33 @@ typedef struct _SN_FLOW {
     BOOLEAN SawNonConnect; /* proxy: a non-CONNECT request was sent on this connection */
     sn_chunk_state Chunk;
     WCHAR Path[STEPNET_PATH_CHARS];
-    UINT8 *Buf; /* SN_MAX_INSPECT bytes, allocated on first use */
+    UINT8 *Buf; /* SN_MAX_INSPECT bytes, allocated on first use, freed when inspection ends */
+    /* the last name this flow was allowed for (under gFlowLock): re-checked on policy change */
+    BOOLEAN HasName;
+    BOOLEAN Revoked;
+    UINT16 NamePort;
+    UINT16 NameKind;
+    char Name[SN_MAX_NAME + 1];
 } SN_FLOW;
+
+/* The name policy: entries plus a hash index, replaced as a whole. */
+typedef struct _SN_NAMESET {
+    STEPNET_NAME *Entries;
+    UINT32 *Bucket;
+    UINT32 *Next;
+    sn_nametab Tab;
+} SN_NAMESET;
 
 static PDEVICE_OBJECT gDevice;
 static HANDLE gEngine;
-static UINT32 gCalloutIds[6]; /* connect v4/v6, flow v4/v6, stream v4/v6 */
-static BOOLEAN gCalloutRegistered[6];
+static UINT32 gCalloutIds[SN_NCALLOUTS]; /* connect v4/v6, flow v4/v6, stream v4/v6, datagram v4/v6 */
+static BOOLEAN gCalloutRegistered[SN_NCALLOUTS];
+
+/* NXDOMAIN injection */
+static HANDLE gInjection;
+static NDIS_HANDLE gNdisObject;
+static NDIS_HANDLE gNblPool;
+static volatile LONG gPendingInjections;
 static volatile LONG gUnloading;
 
 /* policy (EX_SPIN_LOCK: shared in classify, exclusive in IOCTLs) */
@@ -105,8 +143,7 @@ static UINT32 gLeaseMs;
 static UINT64 gAgentPid;
 static STEPNET_RULE *gRules;
 static ULONG gRuleCount;
-static STEPNET_NAME *gNames;
-static ULONG gNameCount;
+static SN_NAMESET *gNameSet;
 static STEPNET_PROXY gProxies[STEPNET_MAX_PROXIES];
 static ULONG gProxyCount;
 static volatile LONG64 gLastHeartbeat; /* KeQueryInterruptTime */
@@ -228,17 +265,51 @@ static UINT8 SnMatchRulesLocked(UINT16 family, const UINT8 *addr, UINT16 port, U
     return result;
 }
 
+static void SnNameMatchLocked(const char *name, UINT16 port, sn_name_match *m) {
+    sn_nametab_lookup(gNameSet ? &gNameSet->Tab : NULL, name, port, m);
+}
+
 static BOOLEAN SnNameAllowedLocked(const char *name, UINT16 port) {
-    for (ULONG i = 0; i < gNameCount; i++) {
-        const STEPNET_NAME *n = &gNames[i];
-        if (n->Port != 0 && n->Port != port) {
-            continue;
-        }
-        if (sn_name_matches(n->Name, name)) {
-            return TRUE;
-        }
+    sn_name_match m;
+    SnNameMatchLocked(name, port, &m);
+    return m.allow != 0;
+}
+
+static ULONG SnNameCountLocked(void) { return gNameSet ? gNameSet->Tab.n : 0; }
+static ULONG SnDenyNameCountLocked(void) { return gNameSet ? gNameSet->Tab.deny : 0; }
+
+/* Denylist verdict for a name: reason NONE when nothing (or an EXEMPT entry) matched. */
+static UINT32 SnDenyReasonLocked(const char *name, UINT16 port, BOOLEAN *block) {
+    sn_name_match m;
+    SnNameMatchLocked(name, port, &m);
+    *block = FALSE;
+    if (!m.found) {
+        return STEPNET_REASON_NONE;
     }
-    return FALSE;
+    switch (m.action) {
+    case SN_ACT_BLOCK:
+        *block = TRUE;
+        return (m.flags & SN_NAME_FLAG_GLOBAL) ? STEPNET_REASON_NAME_GLOBAL : STEPNET_REASON_NAME_BLOCKED;
+    case SN_ACT_AUDIT:
+        return STEPNET_REASON_NAME_AUDITED;
+    }
+    return STEPNET_REASON_NONE; /* EXEMPT */
+}
+
+static void SnFreeNameSet(SN_NAMESET *ns) {
+    if (ns == NULL) {
+        return;
+    }
+    if (ns->Entries) {
+        ExFreePoolWithTag(ns->Entries, SN_TAG);
+    }
+    if (ns->Bucket) {
+        ExFreePoolWithTag(ns->Bucket, SN_TAG);
+    }
+    if (ns->Next) {
+        ExFreePoolWithTag(ns->Next, SN_TAG);
+    }
+    ExFreePoolWithTag(ns, SN_TAG);
 }
 
 /* "1.2.3.4" / "2001:db8::1" target in a proxy request: check it like an address. */
@@ -260,7 +331,19 @@ static BOOLEAN SnParseIpLiteral(const char *s, UINT16 *family, UINT8 addr[16]) {
     return FALSE;
 }
 
+/* MATCH_EVENTS_ONLY: only blocks and name-policy matches reach the client. */
+static BOOLEAN SnWantEvent(const STEPNET_EVENT *ev) {
+    if (!(ReadULongNoFence((ULONG *)&gFlags) & STEPNET_FLAG_MATCH_EVENTS_ONLY)) {
+        return TRUE;
+    }
+    return ev->Verdict == STEPNET_VERDICT_BLOCKED || ev->Reason == STEPNET_REASON_NAME_AUDITED ||
+           ev->Reason == STEPNET_REASON_NAME_BLOCKED || ev->Reason == STEPNET_REASON_NAME_GLOBAL;
+}
+
 static void SnPushEvent(const STEPNET_EVENT *ev) {
+    if (!SnWantEvent(ev)) {
+        return;
+    }
     KLOCK_QUEUE_HANDLE lh;
     KeAcquireInStackQueuedSpinLock(&gEventLock, &lh);
     ULONG slot;
@@ -316,6 +399,17 @@ static void SnNameEvent(const SN_FLOW *f, UINT16 kind, const char *name, UINT16 
 
 static void SnFlowRef(SN_FLOW *f) { InterlockedIncrement(&f->Ref); }
 
+/* Remembers the name a flow was allowed for, so a later policy change can revoke it. */
+static void SnRecordName(SN_FLOW *f, UINT16 kind, const char *name, UINT16 port) {
+    KLOCK_QUEUE_HANDLE lh;
+    KeAcquireInStackQueuedSpinLock(&gFlowLock, &lh);
+    RtlStringCchCopyA(f->Name, sizeof(f->Name), name);
+    f->NamePort = port;
+    f->NameKind = kind;
+    f->HasName = TRUE;
+    KeReleaseInStackQueuedSpinLock(&lh);
+}
+
 static void SnFlowDeref(SN_FLOW *f) {
     if (InterlockedDecrement(&f->Ref) == 0) {
         if (f->Buf) {
@@ -337,13 +431,18 @@ typedef struct _SN_DECISION {
     SN_KIND Inspect; /* 0 = no stream inspection */
 } SN_DECISION;
 
-/* proxy flows are enforced in allowlist and denylist; name checks only in allowlist */
+/* Whether an UNREADABLE flow is dropped: proxy flows in allowlist and denylist, name
+ * checks only in allowlist. (A readable name that a denylist BLOCK entry matches is
+ * dropped in denylist too: see SnShouldDrop.) */
 static BOOLEAN SnEnforcing(SN_KIND kind, UINT32 mode) {
     if (kind == SN_KIND_PROXY) {
         return mode != STEPNET_MODE_OBSERVE;
     }
     return mode == STEPNET_MODE_ALLOWLIST;
 }
+
+/* A name was read and checked: drop it? (observe never drops) */
+static BOOLEAN SnShouldDrop(UINT32 mode, BOOLEAN allowed) { return mode != STEPNET_MODE_OBSERVE && !allowed; }
 
 static void SnDecideLocked(UINT16 family, const UINT8 *addr, UINT16 rport, UINT8 proto, UINT64 pid, SN_DECISION *d) {
     RtlZeroMemory(d, sizeof(*d));
@@ -379,9 +478,15 @@ static void SnDecideLocked(UINT16 family, const UINT8 *addr, UINT16 rport, UINT8
      * it must carry that name. Explicit IP-only rules need no name. Observe mode
      * reads names for reporting. */
     if (proto == 6 && (gFlags & STEPNET_FLAG_CHECK_NAMES) && (rport == 443 || rport == 80) &&
-        (d->Mode == STEPNET_MODE_ALLOWLIST || d->Mode == STEPNET_MODE_OBSERVE) &&
+        (d->Mode == STEPNET_MODE_ALLOWLIST || d->Mode == STEPNET_MODE_OBSERVE ||
+         (d->Mode == STEPNET_MODE_DENYLIST && SnDenyNameCountLocked() > 0)) &&
         !(m == STEPNET_RULE_ALLOW && ipOnly)) {
         d->Inspect = rport == 443 ? SN_KIND_TLS : SN_KIND_HTTP;
+    }
+    /* DNS over TCP: queries read like UDP ones; a blocked name drops the connection */
+    if (proto == 6 && rport == 53 && d->Mode == STEPNET_MODE_DENYLIST && (gFlags & STEPNET_FLAG_INSPECT_DNS) &&
+        SnDenyNameCountLocked() > 0) {
+        d->Inspect = SN_KIND_DNS;
     }
 }
 
@@ -515,8 +620,8 @@ static void NTAPI SnClassifyConnect(const FWPS_INCOMING_VALUES0 *inFixed, const 
         out->actionType = FWP_ACTION_PERMIT;
     }
 
-    if (d.IsAgent || (t.CondFlags & FWP_CONDITION_FLAG_IS_REAUTHORIZE)) {
-        return; /* no event for the client itself or for re-authorization */
+    if (d.IsAgent || ((t.CondFlags & FWP_CONDITION_FLAG_IS_REAUTHORIZE) && !d.Block)) {
+        return; /* no event for the client itself or for a re-authorization that changed nothing */
     }
     InterlockedIncrement64((LONG64 *)&gStats.Connects);
     if (d.Block) {
@@ -685,7 +790,7 @@ static UINT32 SnModeNow(void) {
 /*
  * Policy for a name read from a stream (proxy target, SNI, Host).
  * Allowlist: an allow rule (IP literal) or an allowed name. Denylist: not hit
- * by a block rule (names are not denylisted). Observe: the allowlist answer,
+ * by a block rule (IP literal) or a BLOCK name (EXEMPT wins). Observe: the allowlist answer,
  * reported only ("would be blocked"), or NONE when no names are configured.
  */
 static UINT32 SnTargetReason(const char *host, UINT16 port, UINT32 mode, BOOLEAN *allowed) {
@@ -698,12 +803,18 @@ static UINT32 SnTargetReason(const char *host, UINT16 port, UINT32 mode, BOOLEAN
     BOOLEAN literal = SnParseIpLiteral(host, &fam, addr);
     UINT8 m = literal ? SnMatchRulesLocked(fam, addr, port, 6, &ipOnly) : 0;
     if (mode == STEPNET_MODE_DENYLIST) {
-        ok = m != STEPNET_RULE_BLOCK;
-        reason = ok ? STEPNET_REASON_NONE : STEPNET_REASON_BLOCK_RULE;
+        if (literal) {
+            ok = m != STEPNET_RULE_BLOCK;
+            reason = ok ? STEPNET_REASON_NONE : STEPNET_REASON_BLOCK_RULE;
+        } else {
+            BOOLEAN block;
+            reason = SnDenyReasonLocked(host, port, &block);
+            ok = !block;
+        }
     } else {
         ok = literal ? m == STEPNET_RULE_ALLOW : SnNameAllowedLocked(host, port);
         reason = ok ? STEPNET_REASON_NAME_ALLOWED : STEPNET_REASON_NAME_DENIED;
-        if (mode == STEPNET_MODE_OBSERVE && gNameCount == 0 && gRuleCount == 0) {
+        if (mode == STEPNET_MODE_OBSERVE && SnNameCountLocked() == 0 && gRuleCount == 0) {
             reason = STEPNET_REASON_NONE;
         }
     }
@@ -785,12 +896,13 @@ static void SnHandleRequest(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STRE
     }
     BOOLEAN allowed;
     UINT32 reason = SnTargetReason(req.host, tport, mode, &allowed);
-    BOOLEAN drop = enforce && !allowed;
+    BOOLEAN drop = SnShouldDrop(mode, allowed);
     SnNameEvent(f, kind, req.host, tport, drop ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED, reason);
     if (drop) {
         SnDropConnection(io, out, f);
         return;
     }
+    SnRecordName(f, kind, req.host, tport);
     if (req.kind == SN_HTTP_CONNECT) {
         /* keep reading until the proxy answers 2xx (a 407 may be followed by another CONNECT) */
         f->State = SN_ST_WAIT_RESPONSE;
@@ -833,14 +945,60 @@ static void SnHandleTls(SN_FLOW *f, UINT8 *buf, SIZE_T have, FWPS_STREAM_CALLOUT
     }
     BOOLEAN allowed;
     UINT32 reason = SnTargetReason(name, f->RemotePort, mode, &allowed);
-    BOOLEAN drop = enforce && !allowed;
+    BOOLEAN drop = SnShouldDrop(mode, allowed);
     SnNameEvent(f, STEPNET_NAME_TLS_SNI, name, f->RemotePort, drop ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED,
                 reason);
     if (drop) {
         SnDropConnection(io, out, f);
         return;
     }
+    SnRecordName(f, STEPNET_NAME_TLS_SNI, name, f->RemotePort);
     SnAllowConnection(io, out, f);
+}
+
+static UINT32 SnBe16(const UINT8 *p) { return ((UINT32)p[0] << 8) | p[1]; }
+
+/* Denylist verdict for a DNS query name (only Port 0 entries apply). */
+static UINT32 SnDnsReason(const char *name, BOOLEAN *block) {
+    KIRQL irql = ExAcquireSpinLockShared(&gPolicyLock);
+    UINT32 reason = SnDenyReasonLocked(name, 0, block);
+    ExReleaseSpinLockShared(&gPolicyLock, irql);
+    return reason;
+}
+
+/* One DNS-over-TCP message (2-byte length + query). Unreadable: step aside (denylist). */
+static void SnHandleDnsTcp(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STREAM_CALLOUT_IO_PACKET0 *io,
+                           FWPS_CLASSIFY_OUT0 *out) {
+    if (SnModeNow() != STEPNET_MODE_DENYLIST) {
+        SnAllowConnection(io, out, f);
+        return;
+    }
+    SIZE_T want = have < 2 ? 2 : 2 + (SIZE_T)SnBe16(buf);
+    if (have < want) {
+        if (!SnNeedMore(io, out, have, want)) {
+            return;
+        }
+        SnAllowConnection(io, out, f); /* larger than we read, or the flow is ending */
+        return;
+    }
+    char name[SN_MAX_NAME + 1];
+    sn_u16 qtype;
+    sn_size qend;
+    if (sn_parse_dns_query(buf + 2, want - 2, name, &qtype, &qend) != SN_OK) {
+        SnAllowConnection(io, out, f); /* not a plain query (zone transfer, garbage): not ours */
+        return;
+    }
+    InterlockedIncrement64((LONG64 *)&gStats.DnsQueries);
+    BOOLEAN block;
+    UINT32 reason = SnDnsReason(name, &block);
+    SnNameEvent(f, STEPNET_NAME_DNS_TCP, name, qtype, block ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED,
+                reason);
+    if (block) {
+        InterlockedIncrement64((LONG64 *)&gStats.DnsBlocked);
+        SnDropConnection(io, out, f);
+        return;
+    }
+    SnPermitBytes(io, out, want); /* the next message comes in the next classify */
 }
 
 /* Passes request body bytes (Content-Length or chunked). Returns TRUE if it set the output. */
@@ -922,7 +1080,11 @@ static void NTAPI SnClassifyStream(const FWPS_INCOMING_VALUES0 *inFixed, const F
     if (io->missedBytes != 0) {
         /* a higher filter removed bytes: our view of the stream is incomplete */
         BOOLEAN enforce = SnEnforcing(f->Kind, SnModeNow());
-        SnNameEvent(f, f->Kind == SN_KIND_TLS ? STEPNET_NAME_TLS_SNI : STEPNET_NAME_PROXY_OPAQUE, NULL, 0,
+        SnNameEvent(f,
+                    f->Kind == SN_KIND_TLS   ? STEPNET_NAME_TLS_SNI
+                    : f->Kind == SN_KIND_DNS ? STEPNET_NAME_DNS_TCP
+                                             : STEPNET_NAME_PROXY_OPAQUE,
+                    NULL, 0,
                     enforce ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED, STEPNET_REASON_UNSUPPORTED);
         SnGiveUp(io, out, f, enforce);
         goto done;
@@ -977,12 +1139,287 @@ static void NTAPI SnClassifyStream(const FWPS_INCOMING_VALUES0 *inFixed, const F
     FwpsCopyStreamDataToBuffer0(sd, f->Buf, len < SN_MAX_INSPECT ? len : SN_MAX_INSPECT, &copied);
     if (f->Kind == SN_KIND_TLS) {
         SnHandleTls(f, f->Buf, copied, io, out);
+    } else if (f->Kind == SN_KIND_DNS) {
+        SnHandleDnsTcp(f, f->Buf, copied, io, out);
     } else {
         SnHandleRequest(f, f->Buf, copied, io, out);
     }
 
 done:
+    if (f->State == SN_ST_DONE && f->Buf != NULL) {
+        /* inspection is over for this flow (classify is serialized per flow) */
+        ExFreePoolWithTag(f->Buf, SN_TAG);
+        f->Buf = NULL;
+    }
     SnFlowDeref(f);
+}
+
+/* ----------------------------------------------------- DATAGRAM_DATA ---- */
+
+static UINT16 SnChecksum(UINT32 sum, const UINT8 *p, SIZE_T n) {
+    for (SIZE_T i = 0; i + 1 < n; i += 2) {
+        sum += ((UINT32)p[i] << 8) | p[i + 1];
+    }
+    if (n & 1) {
+        sum += (UINT32)p[n - 1] << 8;
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return (UINT16)~sum;
+}
+
+static UINT32 SnSum(const UINT8 *p, SIZE_T n) {
+    UINT32 sum = 0;
+    for (SIZE_T i = 0; i + 1 < n; i += 2) {
+        sum += ((UINT32)p[i] << 8) | p[i + 1];
+    }
+    return sum;
+}
+
+static void SnPut16(UINT8 *p, UINT32 v) {
+    p[0] = (UINT8)(v >> 8);
+    p[1] = (UINT8)v;
+}
+
+static void NTAPI SnInjectComplete(void *context, NET_BUFFER_LIST *nbl, BOOLEAN dispatchLevel) {
+    UNREFERENCED_PARAMETER(dispatchLevel);
+    PMDL mdl = NET_BUFFER_FIRST_MDL(NET_BUFFER_LIST_FIRST_NB(nbl));
+    FwpsFreeNetBufferList0(nbl);
+    if (mdl) {
+        IoFreeMdl(mdl);
+    }
+    ExFreePoolWithTag(context, SN_TAG);
+    InterlockedDecrement(&gPendingInjections);
+}
+
+/* What the datagram callout knows about the query it is answering. */
+typedef struct _SN_DGRAM {
+    UINT16 Family;
+    UINT8 Local[16];
+    UINT8 Remote[16];
+    UINT16 LocalPort;
+    UINT16 RemotePort;
+    UINT32 Direction;
+    IF_INDEX IfIndex;
+    IF_INDEX SubIfIndex;
+    COMPARTMENT_ID Compartment;
+    UINT64 Pid;
+} SN_DGRAM;
+
+/*
+ * Answers the query with NXDOMAIN as if the server had: an IP + UDP + DNS packet from
+ * the server to the asking socket, indicated on the receive path of the interface the
+ * query was leaving on. Checksums are computed (nothing offloads them for us).
+ */
+static NTSTATUS SnInjectNxdomain(const SN_DGRAM *g, const UINT8 *query, sn_size qend) {
+    if (gInjection == NULL || gNblPool == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    BOOLEAN v6 = g->Family == STEPNET_FAMILY_V6;
+    SIZE_T ipLen = v6 ? 40 : 20;
+    SIZE_T total = ipLen + 8 + qend;
+    UINT8 *pkt = (UINT8 *)ExAllocatePoolZero(NonPagedPoolNx, total, SN_TAG);
+    if (pkt == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    UINT8 *udp = pkt + ipLen;
+    SIZE_T dnsLen = sn_build_dns_nxdomain(query, qend, udp + 8, qend);
+    if (dnsLen == 0) {
+        ExFreePoolWithTag(pkt, SN_TAG);
+        return STATUS_INVALID_PARAMETER;
+    }
+    UINT32 udpLen = (UINT32)(8 + dnsLen);
+    SnPut16(udp, g->RemotePort);
+    SnPut16(udp + 2, g->LocalPort);
+    SnPut16(udp + 4, udpLen);
+    UINT32 pseudo;
+    if (v6) {
+        pkt[0] = 0x60;
+        SnPut16(pkt + 4, udpLen);
+        pkt[6] = 17;
+        pkt[7] = 64;
+        RtlCopyMemory(pkt + 8, g->Remote, 16);
+        RtlCopyMemory(pkt + 24, g->Local, 16);
+        pseudo = SnSum(pkt + 8, 32) + udpLen + 17;
+    } else {
+        pkt[0] = 0x45;
+        SnPut16(pkt + 2, (UINT32)total);
+        pkt[8] = 128;
+        pkt[9] = 17;
+        RtlCopyMemory(pkt + 12, g->Remote, 4);
+        RtlCopyMemory(pkt + 16, g->Local, 4);
+        SnPut16(pkt + 10, SnChecksum(0, pkt, 20));
+        pseudo = SnSum(pkt + 12, 8) + udpLen + 17;
+    }
+    UINT16 cs = SnChecksum(pseudo, udp, udpLen);
+    SnPut16(udp + 6, cs == 0 ? 0xFFFF : cs);
+
+    PMDL mdl = IoAllocateMdl(pkt, (ULONG)total, FALSE, FALSE, NULL);
+    if (mdl == NULL) {
+        ExFreePoolWithTag(pkt, SN_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    MmBuildMdlForNonPagedPool(mdl);
+    NET_BUFFER_LIST *nbl = NULL;
+    NTSTATUS st = FwpsAllocateNetBufferAndNetBufferList0(gNblPool, 0, 0, mdl, 0, total, &nbl);
+    if (!NT_SUCCESS(st)) {
+        IoFreeMdl(mdl);
+        ExFreePoolWithTag(pkt, SN_TAG);
+        return st;
+    }
+    InterlockedIncrement(&gPendingInjections);
+    st = FwpsInjectTransportReceiveAsync0(gInjection, NULL, NULL, 0, (ADDRESS_FAMILY)g->Family, g->Compartment,
+                                          g->IfIndex, g->SubIfIndex, nbl, SnInjectComplete, pkt);
+    if (!NT_SUCCESS(st)) {
+        FwpsFreeNetBufferList0(nbl);
+        IoFreeMdl(mdl);
+        ExFreePoolWithTag(pkt, SN_TAG);
+        InterlockedDecrement(&gPendingInjections);
+    }
+    return st;
+}
+
+static void SnDnsEvent(const SN_DGRAM *g, const char *name, UINT16 qtype, BOOLEAN blocked, UINT32 reason) {
+    STEPNET_EVENT *ev = (STEPNET_EVENT *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(STEPNET_EVENT), SN_TAG);
+    if (ev == NULL) {
+        InterlockedIncrement64((LONG64 *)&gStats.EventsDropped);
+        return;
+    }
+    ev->Type = STEPNET_EVENT_NAME;
+    ev->Verdict = blocked ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED;
+    ev->Reason = reason;
+    ev->Pid = g->Pid;
+    SnFillTime(ev);
+    ev->Family = g->Family;
+    ev->Protocol = 17;
+    ev->RemotePort = g->RemotePort;
+    ev->LocalPort = g->LocalPort;
+    RtlCopyMemory(ev->RemoteAddr, g->Remote, 16);
+    ev->TargetPort = qtype;
+    ev->NameKind = STEPNET_NAME_DNS;
+    RtlStringCchCopyA(ev->Name, STEPNET_NAME_LEN, name);
+    InterlockedIncrement64((LONG64 *)&gStats.NameEvents);
+    if (blocked) {
+        InterlockedIncrement64((LONG64 *)&gStats.Blocks);
+    }
+    SnPushEvent(ev);
+    ExFreePoolWithTag(ev, SN_TAG);
+}
+
+static void SnReadDgram(const FWPS_INCOMING_VALUES0 *in, const FWPS_INCOMING_METADATA_VALUES0 *meta, SN_DGRAM *g) {
+    RtlZeroMemory(g, sizeof(*g));
+    const FWPS_INCOMING_VALUE0 *v = in->incomingValue;
+    if (in->layerId == FWPS_LAYER_DATAGRAM_DATA_V4) {
+        g->Family = STEPNET_FAMILY_V4;
+        UINT32 l = v[FWPS_FIELD_DATAGRAM_DATA_V4_IP_LOCAL_ADDRESS].value.uint32;
+        UINT32 r = v[FWPS_FIELD_DATAGRAM_DATA_V4_IP_REMOTE_ADDRESS].value.uint32;
+        for (int i = 0; i < 4; i++) {
+            g->Local[i] = (UINT8)(l >> (24 - 8 * i));
+            g->Remote[i] = (UINT8)(r >> (24 - 8 * i));
+        }
+        g->LocalPort = v[FWPS_FIELD_DATAGRAM_DATA_V4_IP_LOCAL_PORT].value.uint16;
+        g->RemotePort = v[FWPS_FIELD_DATAGRAM_DATA_V4_IP_REMOTE_PORT].value.uint16;
+        g->Direction = v[FWPS_FIELD_DATAGRAM_DATA_V4_DIRECTION].value.uint32;
+        g->IfIndex = v[FWPS_FIELD_DATAGRAM_DATA_V4_INTERFACE_INDEX].value.uint32;
+        g->SubIfIndex = v[FWPS_FIELD_DATAGRAM_DATA_V4_SUB_INTERFACE_INDEX].value.uint32;
+    } else {
+        g->Family = STEPNET_FAMILY_V6;
+        if (v[FWPS_FIELD_DATAGRAM_DATA_V6_IP_LOCAL_ADDRESS].value.byteArray16) {
+            RtlCopyMemory(g->Local, v[FWPS_FIELD_DATAGRAM_DATA_V6_IP_LOCAL_ADDRESS].value.byteArray16->byteArray16, 16);
+        }
+        if (v[FWPS_FIELD_DATAGRAM_DATA_V6_IP_REMOTE_ADDRESS].value.byteArray16) {
+            RtlCopyMemory(g->Remote, v[FWPS_FIELD_DATAGRAM_DATA_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16,
+                          16);
+        }
+        g->LocalPort = v[FWPS_FIELD_DATAGRAM_DATA_V6_IP_LOCAL_PORT].value.uint16;
+        g->RemotePort = v[FWPS_FIELD_DATAGRAM_DATA_V6_IP_REMOTE_PORT].value.uint16;
+        g->Direction = v[FWPS_FIELD_DATAGRAM_DATA_V6_DIRECTION].value.uint32;
+        g->IfIndex = v[FWPS_FIELD_DATAGRAM_DATA_V6_INTERFACE_INDEX].value.uint32;
+        g->SubIfIndex = v[FWPS_FIELD_DATAGRAM_DATA_V6_SUB_INTERFACE_INDEX].value.uint32;
+    }
+    g->Compartment = FWPS_IS_METADATA_FIELD_PRESENT(meta, FWPS_METADATA_FIELD_COMPARTMENT_ID)
+                         ? (COMPARTMENT_ID)meta->compartmentId
+                         : UNSPECIFIED_COMPARTMENT_ID;
+    g->Pid = FWPS_IS_METADATA_FIELD_PRESENT(meta, FWPS_METADATA_FIELD_PROCESS_ID) ? meta->processId : 0;
+}
+
+/*
+ * Outbound UDP to port 53. Every datagram in the list is read; if any carries a
+ * blocked name the whole list is absorbed (DNS sends one query per datagram) and
+ * each blocked query gets its NXDOMAIN. Anything we cannot parse passes.
+ */
+static void NTAPI SnClassifyDatagram(const FWPS_INCOMING_VALUES0 *inFixed, const FWPS_INCOMING_METADATA_VALUES0 *inMeta,
+                                     void *layerData, const void *classifyContext, const FWPS_FILTER3 *filter,
+                                     UINT64 flowContext, FWPS_CLASSIFY_OUT0 *out) {
+    UNREFERENCED_PARAMETER(classifyContext);
+    UNREFERENCED_PARAMETER(filter);
+    UNREFERENCED_PARAMETER(flowContext);
+
+    if (!(out->rights & FWPS_RIGHT_ACTION_WRITE)) {
+        return;
+    }
+    out->actionType = FWP_ACTION_PERMIT;
+    NET_BUFFER_LIST *nbl = (NET_BUFFER_LIST *)layerData;
+    if (nbl == NULL || gUnloading) {
+        return;
+    }
+    if (gInjection != NULL) {
+        FWPS_PACKET_INJECTION_STATE is = FwpsQueryPacketInjectionState0(gInjection, nbl, NULL);
+        if (is == FWPS_PACKET_INJECTED_BY_SELF || is == FWPS_PACKET_PREVIOUSLY_INJECTED_BY_SELF) {
+            return;
+        }
+    }
+    SN_DGRAM g;
+    SnReadDgram(inFixed, inMeta, &g);
+    if (g.Direction != FWP_DIRECTION_OUTBOUND || g.RemotePort != 53) {
+        return;
+    }
+    BOOLEAN expired;
+    KIRQL irql = ExAcquireSpinLockShared(&gPolicyLock);
+    BOOLEAN active = SnEffectiveModeLocked(&expired) == STEPNET_MODE_DENYLIST && (gFlags & STEPNET_FLAG_INSPECT_DNS) &&
+                     SnDenyNameCountLocked() > 0 && !(gAgentPid != 0 && g.Pid == gAgentPid);
+    ExReleaseSpinLockShared(&gPolicyLock, irql);
+    if (!active) {
+        return;
+    }
+
+    BOOLEAN absorb = FALSE;
+    for (NET_BUFFER *nb = NET_BUFFER_LIST_FIRST_NB(nbl); nb != NULL; nb = NET_BUFFER_NEXT_NB(nb)) {
+        ULONG len = NET_BUFFER_DATA_LENGTH(nb);
+        ULONG peek = len < SN_DNS_PEEK ? len : SN_DNS_PEEK;
+        UINT8 storage[SN_DNS_PEEK];
+        const UINT8 *p = peek ? (const UINT8 *)NdisGetDataBuffer(nb, peek, storage, 1, 0) : NULL;
+        if (p == NULL) {
+            continue;
+        }
+        /* outbound data normally starts at the UDP header; accept either layout */
+        ULONG off = 0;
+        if (peek >= 8 && SnBe16(p + 2) == g.RemotePort && SnBe16(p + 4) == len) {
+            off = 8;
+        }
+        char name[SN_MAX_NAME + 1];
+        sn_u16 qtype;
+        sn_size qend;
+        if (sn_parse_dns_query(p + off, peek - off, name, &qtype, &qend) != SN_OK) {
+            continue;
+        }
+        InterlockedIncrement64((LONG64 *)&gStats.DnsQueries);
+        BOOLEAN block;
+        UINT32 reason = SnDnsReason(name, &block);
+        if (block) {
+            absorb = TRUE;
+            InterlockedIncrement64((LONG64 *)&gStats.DnsBlocked);
+            /* if the answer cannot be sent the query is still dropped: the client times out */
+            (void)SnInjectNxdomain(&g, p + off, qend);
+        }
+        SnDnsEvent(&g, name, qtype, block, reason);
+    }
+    if (absorb) {
+        out->actionType = FWP_ACTION_BLOCK;
+        out->flags |= FWPS_CLASSIFY_OUT_FLAG_ABSORB;
+        out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+    }
 }
 
 static NTSTATUS NTAPI SnNotify(FWPS_CALLOUT_NOTIFY_TYPE type, const GUID *filterKey, FWPS_FILTER3 *filter) {
@@ -1067,6 +1504,10 @@ static NTSTATUS SnRegisterWfp(void) {
                              FWP_CALLOUT_FLAG_CONDITIONAL_ON_FLOW, L"StepSecurity stream v4"));
     SN_TRY(SnRegisterCallout(5, &SN_CALLOUT_STREAM_V6, &FWPM_LAYER_STREAM_V6, SnClassifyStream, SnFlowDelete,
                              FWP_CALLOUT_FLAG_CONDITIONAL_ON_FLOW, L"StepSecurity stream v6"));
+    SN_TRY(SnRegisterCallout(6, &SN_CALLOUT_DGRAM_V4, &FWPM_LAYER_DATAGRAM_DATA_V4, SnClassifyDatagram, NULL, 0,
+                             L"StepSecurity DNS v4"));
+    SN_TRY(SnRegisterCallout(7, &SN_CALLOUT_DGRAM_V6, &FWPM_LAYER_DATAGRAM_DATA_V6, SnClassifyDatagram, NULL, 0,
+                             L"StepSecurity DNS v6"));
 
     /* ALE connect: everything except loopback; if our callout ever goes away, permit */
     FWPM_FILTER_CONDITION0 notLoopback = {0};
@@ -1100,6 +1541,27 @@ static NTSTATUS SnRegisterWfp(void) {
                        L"StepSecurity stream v4"));
     SN_TRY(SnAddFilter(&FWPM_LAYER_STREAM_V6, &SN_CALLOUT_STREAM_V6, FWP_ACTION_CALLOUT_UNKNOWN, 0, NULL, 0,
                        L"StepSecurity stream v6"));
+
+    /* datagram data: outbound UDP to port 53, not loopback. The callout returns at
+     * once unless denylist + INSPECT_DNS is on. */
+    FWPM_FILTER_CONDITION0 dns[4] = {0};
+    dns[0].fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+    dns[0].matchType = FWP_MATCH_EQUAL;
+    dns[0].conditionValue.type = FWP_UINT8;
+    dns[0].conditionValue.uint8 = 17;
+    dns[1].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+    dns[1].matchType = FWP_MATCH_EQUAL;
+    dns[1].conditionValue.type = FWP_UINT16;
+    dns[1].conditionValue.uint16 = 53;
+    dns[2].fieldKey = FWPM_CONDITION_DIRECTION;
+    dns[2].matchType = FWP_MATCH_EQUAL;
+    dns[2].conditionValue.type = FWP_UINT32;
+    dns[2].conditionValue.uint32 = FWP_DIRECTION_OUTBOUND;
+    dns[3] = notLoopback;
+    SN_TRY(SnAddFilter(&FWPM_LAYER_DATAGRAM_DATA_V4, &SN_CALLOUT_DGRAM_V4, FWP_ACTION_CALLOUT_TERMINATING,
+                       FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED, dns, 4, L"StepSecurity DNS v4"));
+    SN_TRY(SnAddFilter(&FWPM_LAYER_DATAGRAM_DATA_V6, &SN_CALLOUT_DGRAM_V6, FWP_ACTION_CALLOUT_TERMINATING,
+                       FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED, dns, 4, L"StepSecurity DNS v6"));
 #undef SN_TRY
 
     if (NT_SUCCESS(st)) {
@@ -1166,7 +1628,7 @@ static void SnSweepFlows(void) {
 static void SnUnregisterCallouts(void) {
     LARGE_INTEGER wait;
     wait.QuadPart = -10 * 1000 * 10; /* 10 ms */
-    for (int i = 5; i >= 0; i--) {
+    for (int i = SN_NCALLOUTS - 1; i >= 0; i--) {
         if (!gCalloutRegistered[i]) {
             continue;
         }
@@ -1181,6 +1643,87 @@ static void SnUnregisterCallouts(void) {
         }
         gCalloutRegistered[i] = FALSE;
     }
+}
+
+/* ----------------------------------------------------- policy change ---- */
+
+/*
+ * Applies a new policy to connections that are already open:
+ *  1. flows we read a name on (SNI / Host / proxy target) and that the policy now
+ *     denies are aborted, and reported;
+ *  2. a no-op filter is added to and removed from ALE connect: any filter change
+ *     there makes Windows re-authorize every open connection through
+ *     SnClassifyConnect (FWP_CONDITION_FLAG_IS_REAUTHORIZE), which blocks the ones
+ *     whose address is now blocked.
+ * PASSIVE_LEVEL (IOCTL).
+ */
+static NTSTATUS SnReauthorize(void) {
+    UINT32 mode = SnModeNow();
+    if (mode != STEPNET_MODE_OBSERVE) {
+        for (;;) {
+            SN_FLOW *flows[64];
+            UINT32 reasons[64];
+            int n = 0;
+            KLOCK_QUEUE_HANDLE lh;
+            KeAcquireInStackQueuedSpinLock(&gFlowLock, &lh);
+            for (PLIST_ENTRY e = gFlows.Flink; e != &gFlows && n < 64; e = e->Flink) {
+                SN_FLOW *f = CONTAINING_RECORD(e, SN_FLOW, Link);
+                if (f->Removing || f->Revoked || !f->HasName) {
+                    continue;
+                }
+                BOOLEAN allowed;
+                UINT32 reason = SnTargetReason(f->Name, f->NamePort, mode, &allowed);
+                if (allowed) {
+                    continue;
+                }
+                f->Revoked = TRUE;
+                SnFlowRef(f);
+                reasons[n] = reason;
+                flows[n++] = f;
+            }
+            KeReleaseInStackQueuedSpinLock(&lh);
+            for (int i = 0; i < n; i++) {
+                FwpsFlowAbort0(flows[i]->FlowId);
+                SnNameEvent(flows[i], flows[i]->NameKind, flows[i]->Name, flows[i]->NamePort, STEPNET_VERDICT_BLOCKED,
+                            reasons[i]);
+                SnFlowDeref(flows[i]);
+            }
+            if (n < 64) {
+                break;
+            }
+        }
+    }
+    /* A short-lived dynamic session of our own (the IOCTL runs in the caller's
+     * process; gEngine belongs to DriverEntry's). Closing it deletes the filters,
+     * which is the second change. */
+    HANDLE eng = NULL;
+    FWPM_SESSION0 ses = {0};
+    ses.flags = FWPM_SESSION_FLAG_DYNAMIC;
+    NTSTATUS st = FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &ses, &eng);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+    /* never matches (remote port 0) and has the lowest weight: it only marks a change */
+    FWPM_FILTER_CONDITION0 never = {0};
+    never.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+    never.matchType = FWP_MATCH_EQUAL;
+    never.conditionValue.type = FWP_UINT16;
+    never.conditionValue.uint16 = 0;
+    const GUID *layers[2] = {&FWPM_LAYER_ALE_AUTH_CONNECT_V4, &FWPM_LAYER_ALE_AUTH_CONNECT_V6};
+    for (int i = 0; i < 2 && NT_SUCCESS(st); i++) {
+        FWPM_FILTER0 f = {0};
+        f.displayData.name = L"StepSecurity policy change";
+        f.layerKey = *layers[i];
+        f.subLayerKey = SN_SUBLAYER;
+        f.weight.type = FWP_UINT8;
+        f.weight.uint8 = 0;
+        f.action.type = FWP_ACTION_PERMIT;
+        f.filterCondition = &never;
+        f.numFilterConditions = 1;
+        st = FwpmFilterAdd0(eng, &f, NULL, NULL);
+    }
+    FwpmEngineClose0(eng);
+    return st;
 }
 
 /* ------------------------------------------------------------ IOCTLs ---- */
@@ -1202,8 +1745,11 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
             return STATUS_INVALID_PARAMETER;
         }
         STEPNET_CONFIG c = *(STEPNET_CONFIG *)buf;
-        if (c.Version != STEPNET_PROTOCOL_VERSION || c.Mode > STEPNET_MODE_DENYLIST) {
+        if (c.Version != STEPNET_PROTOCOL_VERSION) {
             return STATUS_REVISION_MISMATCH;
+        }
+        if (c.Mode > STEPNET_MODE_DENYLIST || (c.Flags & ~SN_ALL_FLAGS) != 0) {
+            return STATUS_INVALID_PARAMETER;
         }
         irql = ExAcquireSpinLockExclusive(&gPolicyLock);
         gMode = c.Mode;
@@ -1215,18 +1761,26 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
         return STATUS_SUCCESS;
     }
 
-    case IOCTL_STEPNET_RESET:
+    case IOCTL_STEPNET_RESET: {
         irql = ExAcquireSpinLockExclusive(&gPolicyLock);
         gMode = STEPNET_MODE_OBSERVE;
         gFlags = 0;
         gRuleCount = 0;
-        gNameCount = 0;
+        SN_NAMESET *old = gNameSet;
+        gNameSet = NULL;
         gProxyCount = 0;
         ExReleaseSpinLockExclusive(&gPolicyLock, irql);
+        SnFreeNameSet(old); /* no classify can hold it: they read it under the shared lock */
         return STATUS_SUCCESS;
+    }
 
+    case IOCTL_STEPNET_REAUTHORIZE:
+        return SnReauthorize();
+
+    case IOCTL_STEPNET_SET_RULES:
     case IOCTL_STEPNET_ADD_RULES: {
-        if (inLen == 0 || inLen % sizeof(STEPNET_RULE) != 0) {
+        BOOLEAN replace = code == IOCTL_STEPNET_SET_RULES;
+        if ((!replace && inLen == 0) || inLen % sizeof(STEPNET_RULE) != 0) {
             return STATUS_INVALID_PARAMETER;
         }
         ULONG n = inLen / sizeof(STEPNET_RULE);
@@ -1241,11 +1795,14 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
         }
         NTSTATUS st = STATUS_SUCCESS;
         irql = ExAcquireSpinLockExclusive(&gPolicyLock);
-        if (gRuleCount + n > STEPNET_MAX_RULES) {
+        ULONG base = replace ? 0 : gRuleCount;
+        if (base + n > STEPNET_MAX_RULES) {
             st = STATUS_INSUFFICIENT_RESOURCES;
         } else {
-            RtlCopyMemory(&gRules[gRuleCount], in, n * sizeof(STEPNET_RULE));
-            gRuleCount += n;
+            if (n) {
+                RtlCopyMemory(&gRules[base], in, n * sizeof(STEPNET_RULE));
+            }
+            gRuleCount = base + n;
         }
         ExReleaseSpinLockExclusive(&gPolicyLock, irql);
         return st;
@@ -1258,16 +1815,33 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
         ULONG n = inLen / sizeof(STEPNET_NAME);
         STEPNET_NAME *in = (STEPNET_NAME *)buf;
         for (ULONG i = 0; i < n; i++) {
-            if (in[i].Len == 0 || in[i].Len >= STEPNET_NAME_LEN || in[i].Name[in[i].Len] != 0) {
+            if (!sn_name_entry_valid((const sn_name_entry *)&in[i])) {
                 return STATUS_INVALID_PARAMETER;
             }
         }
-        irql = ExAcquireSpinLockExclusive(&gPolicyLock);
+        /* build the new set outside the lock, swap it in, free the old one */
+        SN_NAMESET *ns = NULL;
         if (n) {
-            RtlCopyMemory(gNames, in, n * sizeof(STEPNET_NAME));
+            UINT32 nb = sn_nametab_buckets(n);
+            ns = (SN_NAMESET *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(SN_NAMESET), SN_TAG);
+            if (ns == NULL) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            ns->Entries = (STEPNET_NAME *)ExAllocatePoolZero(NonPagedPoolNx, (SIZE_T)n * sizeof(STEPNET_NAME), SN_TAG);
+            ns->Bucket = (UINT32 *)ExAllocatePoolZero(NonPagedPoolNx, (SIZE_T)nb * sizeof(UINT32), SN_TAG);
+            ns->Next = (UINT32 *)ExAllocatePoolZero(NonPagedPoolNx, (SIZE_T)n * sizeof(UINT32), SN_TAG);
+            if (!ns->Entries || !ns->Bucket || !ns->Next) {
+                SnFreeNameSet(ns);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            RtlCopyMemory(ns->Entries, in, (SIZE_T)n * sizeof(STEPNET_NAME));
+            sn_nametab_build(&ns->Tab, (const sn_name_entry *)ns->Entries, n, ns->Bucket, nb, ns->Next);
         }
-        gNameCount = n;
+        irql = ExAcquireSpinLockExclusive(&gPolicyLock);
+        SN_NAMESET *old = gNameSet;
+        gNameSet = ns;
         ExReleaseSpinLockExclusive(&gPolicyLock, irql);
+        SnFreeNameSet(old);
         return STATUS_SUCCESS;
     }
 
@@ -1312,7 +1886,7 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
         if (outLen < sizeof(STEPNET_STATS)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
-        STEPNET_STATS s = gStats;
+        STEPNET_STATS s = gStats; /* DnsQueries / DnsBlocked included */
         irql = ExAcquireSpinLockShared(&gPolicyLock);
         s.Mode = gMode;
         ExReleaseSpinLockShared(&gPolicyLock, irql);
@@ -1356,10 +1930,8 @@ static void SnFreeGlobals(void) {
         ExFreePoolWithTag(gRules, SN_TAG);
         gRules = NULL;
     }
-    if (gNames) {
-        ExFreePoolWithTag(gNames, SN_TAG);
-        gNames = NULL;
-    }
+    SnFreeNameSet(gNameSet);
+    gNameSet = NULL;
     if (gEvents) {
         ExFreePoolWithTag(gEvents, SN_TAG);
         gEvents = NULL;
@@ -1375,6 +1947,24 @@ void SnUnload(PDRIVER_OBJECT drv) {
         gEngine = NULL;
     }
     SnUnregisterCallouts();
+    /* injected NXDOMAIN packets still in the stack own NBLs from our pool */
+    LARGE_INTEGER wait;
+    wait.QuadPart = -10 * 1000 * 10; /* 10 ms */
+    while (gPendingInjections > 0) {
+        KeDelayExecutionThread(KernelMode, FALSE, &wait);
+    }
+    if (gInjection) {
+        FwpsInjectionHandleDestroy0(gInjection);
+        gInjection = NULL;
+    }
+    if (gNblPool) {
+        NdisFreeNetBufferListPool(gNblPool);
+        gNblPool = NULL;
+    }
+    if (gNdisObject) {
+        NdisFreeGenericObject((PNDIS_GENERIC_OBJECT)gNdisObject);
+        gNdisObject = NULL;
+    }
     UNICODE_STRING link = RTL_CONSTANT_STRING(STEPNET_DOS_DEVICE_NAME);
     IoDeleteSymbolicLink(&link);
     if (gDevice) {
@@ -1395,9 +1985,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
     gPolicyLock = 0;
 
     gRules = (STEPNET_RULE *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(STEPNET_RULE) * STEPNET_MAX_RULES, SN_TAG);
-    gNames = (STEPNET_NAME *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(STEPNET_NAME) * STEPNET_MAX_NAMES, SN_TAG);
     gEvents = (STEPNET_EVENT *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(STEPNET_EVENT) * SN_MAX_EVENTS, SN_TAG);
-    if (!gRules || !gNames || !gEvents) {
+    if (!gRules || !gEvents) {
         SnFreeGlobals();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1424,6 +2013,23 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
     drv->DriverUnload = SnUnload;
 
     InterlockedExchange64(&gLastHeartbeat, (LONG64)KeQueryInterruptTime());
+
+    /* NXDOMAIN answers: an injection handle and a pool for the packets we build */
+    gNdisObject = (NDIS_HANDLE)NdisAllocateGenericObject(drv, SN_TAG, 0);
+    if (gNdisObject) {
+        NET_BUFFER_LIST_POOL_PARAMETERS pp = {0};
+        pp.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+        pp.Header.Revision = NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
+        pp.Header.Size = NDIS_SIZEOF_NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
+        pp.fAllocateNetBuffer = TRUE;
+        pp.PoolTag = SN_TAG;
+        gNblPool = NdisAllocateNetBufferListPool(gNdisObject, &pp);
+    }
+    st = FwpsInjectionHandleCreate0(AF_UNSPEC, FWPS_INJECTION_TYPE_TRANSPORT, &gInjection);
+    if (!NT_SUCCESS(st) || gNblPool == NULL) {
+        SnUnload(drv);
+        return NT_SUCCESS(st) ? STATUS_INSUFFICIENT_RESOURCES : st;
+    }
     st = SnRegisterWfp();
     if (!NT_SUCCESS(st)) {
         SnUnload(drv);

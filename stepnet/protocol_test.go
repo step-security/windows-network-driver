@@ -11,7 +11,7 @@ import (
 // Sizes must match the C_ASSERTs in driver/stepnet.c.
 func TestWireSizes(t *testing.T) {
 	for name, got := range map[string]int{"config": sizeConfig, "rule": sizeRule, "name": sizeName, "proxy": sizeProxy, "event": sizeEvent, "stats": sizeStats} {
-		want := map[string]int{"config": 24, "rule": 24, "name": 260, "proxy": 20, "event": 568, "stats": 56}[name]
+		want := map[string]int{"config": 24, "rule": 24, "name": 264, "proxy": 20, "event": 568, "stats": 72}[name]
 		if got != want {
 			t.Errorf("%s: size %d, want %d", name, got, want)
 		}
@@ -57,8 +57,8 @@ func TestEncodeNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(b) != 2*sizeName || string(b[4:14]) != "github.com" || b[14] != 0 ||
-		binary.LittleEndian.Uint16(b[260:]) != 443 {
+	if len(b) != 2*sizeName || string(b[8:18]) != "github.com" || b[18] != 0 ||
+		binary.LittleEndian.Uint16(b[264:]) != 443 {
 		t.Fatalf("bad names encoding")
 	}
 	if _, err := encodeNames([]Name{{Name: "."}}); err == nil {
@@ -106,5 +106,34 @@ func TestEncodeProxiesValidation(t *testing.T) {
 	}
 	if _, err := encodeProxies([]netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:0")}); err == nil {
 		t.Error("port 0 accepted")
+	}
+}
+
+func TestNameActions(t *testing.T) {
+	b, err := encodeNames([]Name{{Name: "*.evil.com", Action: NameBlock, Global: true}, {Name: "ok.evil.com", Action: NameExempt}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b[2] != uint8(NameBlock) || b[3] != nameFlagGlobal || binary.LittleEndian.Uint16(b[4:]) != 10 ||
+		b[264+2] != uint8(NameExempt) || b[264+3] != 0 {
+		t.Fatalf("bad encoding % x", b[:8])
+	}
+	for _, bad := range []string{"a..com", "*.", "a.*.com", "ex ample.com", "*.*.com", "-"} {
+		_, err := encodeNames([]Name{{Name: bad, Action: NameBlock}})
+		if bad == "-" {
+			if err != nil {
+				t.Errorf("%q rejected: %v", bad, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if _, err := encodeNames([]Name{{Name: "x.com", Action: 9}}); err == nil {
+		t.Error("bad action accepted")
+	}
+	if !ValidName("_dmarc.example.com") || ValidName("Example.com") {
+		t.Error("ValidName")
 	}
 }

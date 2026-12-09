@@ -11,7 +11,7 @@
 #ifndef STEPNET_SHARED_H
 #define STEPNET_SHARED_H
 
-#define STEPNET_PROTOCOL_VERSION 2
+#define STEPNET_PROTOCOL_VERSION 3
 
 #define STEPNET_NT_DEVICE_NAME L"\\Device\\StepNet"
 #define STEPNET_DOS_DEVICE_NAME L"\\DosDevices\\StepNet"
@@ -29,14 +29,21 @@
 #define IOCTL_STEPNET_HEARTBEAT STEPNET_CTL(6)   /* renews the lease */
 #define IOCTL_STEPNET_READ_EVENTS STEPNET_CTL(7) /* out: STEPNET_EVENT[] (as many as fit) */
 #define IOCTL_STEPNET_GET_STATS STEPNET_CTL(8)   /* out: STEPNET_STATS */
+#define IOCTL_STEPNET_SET_RULES STEPNET_CTL(9)   /* in: STEPNET_RULE[] (replaces, atomically) */
+#define IOCTL_STEPNET_REAUTHORIZE STEPNET_CTL(10) /* asks Windows to re-check open connections against
+                                                     the current policy (call after a policy change) */
 
 /* STEPNET_CONFIG.Mode */
 #define STEPNET_MODE_OBSERVE 0   /* report only, never block */
 #define STEPNET_MODE_ALLOWLIST 1 /* block unless an allow rule / name matches */
-#define STEPNET_MODE_DENYLIST 2  /* allow unless a block rule matches */
+#define STEPNET_MODE_DENYLIST 2  /* allow unless a block rule or a BLOCK name matches; names that
+                                    cannot be read are allowed (the firewall's mode) */
 
 /* STEPNET_CONFIG.Flags */
 #define STEPNET_FLAG_CHECK_NAMES 0x1 /* read TLS SNI / HTTP Host on 443/80: enforced in allowlist, reported in observe */
+#define STEPNET_FLAG_INSPECT_DNS 0x2 /* denylist: read outbound DNS queries (UDP and TCP 53); a BLOCK name
+                                        gets an NXDOMAIN answer from the driver, others pass untouched */
+#define STEPNET_FLAG_MATCH_EVENTS_ONLY 0x4 /* report only blocks and BLOCK/AUDIT name matches */
 
 #define STEPNET_FAMILY_V4 2   /* AF_INET */
 #define STEPNET_FAMILY_V6 23  /* AF_INET6 */
@@ -50,7 +57,7 @@
                                          an allowed name when CHECK_NAMES is on. */
 
 #define STEPNET_MAX_RULES 16384
-#define STEPNET_MAX_NAMES 4096
+#define STEPNET_MAX_NAMES 65536
 #define STEPNET_MAX_PROXIES 16
 #define STEPNET_NAME_LEN 256
 #define STEPNET_PATH_CHARS 128
@@ -75,11 +82,23 @@ typedef struct _STEPNET_RULE {
     UINT8 Addr[16];
 } STEPNET_RULE;       /* 24 bytes */
 
+/* STEPNET_NAME.Action */
+#define STEPNET_NAME_ALLOW 0  /* allowlist mode: an allowed name */
+#define STEPNET_NAME_BLOCK 1  /* denylist mode: blocked */
+#define STEPNET_NAME_AUDIT 2  /* denylist mode: allowed, reported */
+#define STEPNET_NAME_EXEMPT 3 /* denylist mode: never blocked (wins over BLOCK) */
+/* STEPNET_NAME.Flags */
+#define STEPNET_NAME_FLAG_GLOBAL 0x1 /* from the global blocklist (wins over a tenant AUDIT; reported apart) */
+
 typedef struct _STEPNET_NAME {
-    UINT16 Port;                    /* remote port, 0 = any */
+    UINT16 Port;                    /* remote port, 0 = any (DNS matches only Port 0) */
+    UINT8 Action;                   /* STEPNET_NAME_* */
+    UINT8 Flags;                    /* STEPNET_NAME_FLAG_* */
     UINT16 Len;                     /* bytes in Name, without NUL */
-    CHAR Name[STEPNET_NAME_LEN];    /* "example.com" or "*.example.com", lower case, NUL terminated */
-} STEPNET_NAME;                     /* 260 bytes */
+    UINT16 Reserved;                /* 0 */
+    CHAR Name[STEPNET_NAME_LEN];    /* "example.com" or "*.example.com" (subdomains only), lower case,
+                                       no trailing dot, NUL terminated */
+} STEPNET_NAME;                     /* 264 bytes */
 
 typedef struct _STEPNET_PROXY {
     UINT16 Family;
@@ -107,6 +126,9 @@ typedef struct _STEPNET_PROXY {
 #define STEPNET_REASON_NAME_ALLOWED 8
 #define STEPNET_REASON_CAPACITY 9       /* inspection needed but no capacity / memory */
 #define STEPNET_REASON_NO_NAME 10       /* inspected flow carried no readable name */
+#define STEPNET_REASON_NAME_BLOCKED 11  /* denylist: a BLOCK name matched */
+#define STEPNET_REASON_NAME_GLOBAL 12   /* denylist: a global-blocklist BLOCK name matched */
+#define STEPNET_REASON_NAME_AUDITED 13  /* denylist: an AUDIT name matched (allowed) */
 
 /* STEPNET_EVENT.NameKind */
 #define STEPNET_NAME_NONE 0
@@ -115,6 +137,8 @@ typedef struct _STEPNET_PROXY {
 #define STEPNET_NAME_PROXY_CONNECT 3
 #define STEPNET_NAME_PROXY_ABSOLUTE 4
 #define STEPNET_NAME_PROXY_OPAQUE 5 /* proxy traffic we cannot read (TLS to the proxy, HTTP/2) */
+#define STEPNET_NAME_DNS 6          /* DNS query over UDP; TargetPort = query type */
+#define STEPNET_NAME_DNS_TCP 7      /* DNS query over TCP; TargetPort = query type */
 
 typedef struct _STEPNET_EVENT {
     UINT16 Type;
@@ -141,9 +165,11 @@ typedef struct _STEPNET_STATS {
     UINT64 EventsDropped;
     UINT64 LeaseExpiries;
     UINT64 FlowsInspected;
+    UINT64 DnsQueries;  /* DNS queries read (UDP and TCP) */
+    UINT64 DnsBlocked;  /* answered with NXDOMAIN / connection dropped */
     UINT32 Mode;
     UINT32 LeaseExpired;
-} STEPNET_STATS; /* 56 bytes */
+} STEPNET_STATS; /* 72 bytes */
 
 #pragma pack(pop)
 

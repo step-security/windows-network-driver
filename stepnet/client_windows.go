@@ -121,6 +121,28 @@ func (c *Client) AddRules(rules ...Rule) error {
 	return nil
 }
 
+
+// SetRules replaces all address rules in one step (no window with a partial list).
+func (c *Client) SetRules(rules ...Rule) error {
+	if len(rules) > MaxRules {
+		return fmt.Errorf("stepnet: %d rules, max %d", len(rules), MaxRules)
+	}
+	b, err := encodeRules(rules)
+	if err != nil {
+		return err
+	}
+	_, err = c.ioctl(ioctlSetRules, b, nil)
+	return err
+}
+
+// Reauthorize applies the current policy to open connections: flows whose name
+// is now denied are aborted, and Windows re-checks every open connection's
+// address. Call it after changing rules or names.
+func (c *Client) Reauthorize() error {
+	_, err := c.ioctl(ioctlReauth, nil, nil)
+	return err
+}
+
 // SetNames replaces the allowed host names.
 func (c *Client) SetNames(names []Name) error {
 	b, err := encodeNames(names)
