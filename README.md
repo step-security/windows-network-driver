@@ -67,6 +67,19 @@ cmd/stepnetctl/           lab tool: load the driver, push a policy, print events
 * Driver: CI (`windows-2022`, WDK 10.0.26100) runs
   `msbuild driver\stepnet.vcxproj /p:Configuration=Release /p:Platform=x64` and test-signs the result.
 
+## Branches
+
+Same flow as agent-windows and ondevice-firewall-windows: feature branch -> PR to `int` -> PR from
+`int` to `main` (the `Branch flow` check fails any other PR to `main`).
+
+* `int`: what the agent's and the firewall's int builds use. They pin the Go module to an `int`
+  commit (`go get github.com/step-security/windows-network-driver@<int commit>`) and take
+  `stepnet.sys` from the CI run of that commit.
+* `main`: what their production releases use, the same way, from a `main` commit.
+
+Change the protocol (`stepnet_shared.h`) only together with its Go mirror, and bump
+`STEPNET_PROTOCOL_VERSION`: a client refuses a driver with another version.
+
 ## Lab use (test-signed build)
 
 Test-signed drivers load only with test signing on (needs Secure Boot off and a reboot):

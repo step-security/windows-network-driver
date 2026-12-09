@@ -1,0 +1,36 @@
+name: Branch flow
+
+# Changes flow feature branch -> int -> main, as in agent-windows and
+# ondevice-firewall-windows: int is what agent-windows and the firewall build their
+# int releases from, main is what their production releases take.
+# A pull request to main must come from int.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  main-from-int:
+    name: Main takes changes only from int
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Require int as the source branch
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [ "$HEAD_REF" != "int" ] || [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            echo "::error::main only takes changes from int (this PR is from $HEAD_REPO:$HEAD_REF). Open the PR against int instead."
+            exit 1
+          fi
+          echo "PR is from int"
