@@ -119,7 +119,8 @@ void sn_normalize_name(const char *src, sn_size srclen, char dst[SN_MAX_NAME + 1
  * UDP payload, or a TCP message without its 2-byte length). On SN_OK, name is
  * the question name lower-cased without the trailing dot ("" for the root),
  * *qtype the question type and *question_end the offset just past the
- * question. SN_NOT_MATCH: a response, another opcode, several questions, or a
+ * question. Compression pointers in the question are followed (bounded).
+ * SN_NOT_MATCH: a response, another opcode, several questions, or a
  * label we will not render as text (a '.' or NUL inside a label). SN_MALFORMED:
  * truncated or over the limits.
  */
@@ -132,6 +133,13 @@ sn_result sn_parse_dns_query(const sn_u8 *msg, sn_size len, char name[SN_MAX_NAM
  * small. question_end comes from sn_parse_dns_query.
  */
 sn_size sn_build_dns_nxdomain(const sn_u8 *query, sn_size question_end, sn_u8 *out, sn_size cap);
+
+/*
+ * Whether the question name (as parsed by sn_parse_dns_query) ends in a compression
+ * pointer. Such a question cannot be answered by copying it (the pointer would point
+ * past the copied bytes), so a blocked one is dropped instead of answered.
+ */
+int sn_dns_question_compressed(const sn_u8 *msg, sn_size question_end);
 
 /* ----------------------------------------------------------- name table -- */
 

@@ -1447,8 +1447,11 @@ static void NTAPI SnClassifyDatagram(const FWPS_INCOMING_VALUES0 *inFixed, const
         if (block) {
             absorb = TRUE;
             InterlockedIncrement64((LONG64 *)&gStats.DnsBlocked);
-            /* if the answer cannot be sent the query is still dropped: the client times out */
-            (void)SnInjectNxdomain(&g, p + off, qend);
+            /* if the answer cannot be sent the query is still dropped: the client times out
+             * (also for a compressed question, which a copied answer could not carry) */
+            if (!sn_dns_question_compressed(p + off, qend)) {
+                (void)SnInjectNxdomain(&g, p + off, qend);
+            }
         }
         SnDnsEvent(&g, name, qtype, block, reason);
     }

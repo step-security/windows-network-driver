@@ -763,6 +763,8 @@ sn_result sn_parse_dns_query(const sn_u8 *msg, sn_size len, char name[SN_MAX_NAM
     }
     sn_size off = 12;
     sn_size out = 0;
+    sn_size after = 0; /* where the question continues after the first pointer; 0 = none yet */
+    int jumps = 0;
     for (;;) {
         if (off >= len) {
             return SN_MALFORMED;
@@ -771,8 +773,25 @@ sn_result sn_parse_dns_query(const sn_u8 *msg, sn_size len, char name[SN_MAX_NAM
         if (l == 0) {
             break;
         }
+        if ((l & 0xC0) == 0xC0) {
+            /* a compression pointer: no client writes one in a question, but servers
+             * accept it, so it must not be a way around the name check. Follow it
+             * inside this message, a bounded number of times (no loops). */
+            if (off >= len || ++jumps > 16) {
+                return SN_MALFORMED;
+            }
+            sn_size target = ((sn_size)(l & 0x3F) << 8) | msg[off];
+            if (after == 0) {
+                after = off + 1;
+            }
+            if (target < 12 || target >= len) {
+                return SN_MALFORMED;
+            }
+            off = target;
+            continue;
+        }
         if ((l & 0xC0) != 0) {
-            return SN_NOT_MATCH; /* compression pointer / extended label in a question */
+            return SN_NOT_MATCH; /* extended label type */
         }
         if (off + l > len) {
             return SN_MALFORMED;
@@ -793,12 +812,31 @@ sn_result sn_parse_dns_query(const sn_u8 *msg, sn_size len, char name[SN_MAX_NAM
         off += l;
     }
     name[out] = 0;
+    if (after != 0) {
+        off = after; /* QTYPE/QCLASS follow the pointer, not the name it points to */
+    }
     if (off + 4 > len) {
         return SN_MALFORMED;
     }
     *qtype = (sn_u16)sn_be16(msg + off);
     *question_end = off + 4;
     return SN_OK;
+}
+
+int sn_dns_question_compressed(const sn_u8 *msg, sn_size question_end) {
+    /* walk the labels as written (no jumps) until the root label or a pointer */
+    sn_size off = 12;
+    while (off < question_end) {
+        sn_u8 l = msg[off];
+        if (l == 0) {
+            return 0;
+        }
+        if ((l & 0xC0) == 0xC0) {
+            return 1;
+        }
+        off += 1u + l;
+    }
+    return 0;
 }
 
 sn_size sn_build_dns_nxdomain(const sn_u8 *query, sn_size question_end, sn_u8 *out, sn_size cap) {

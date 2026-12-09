@@ -302,6 +302,35 @@ static size_t make_query(unsigned char *out, const char *name, unsigned qtype, i
 }
 
 static void test_dns(void) {
+    {
+        /* a compression pointer in the question (servers accept it): followed, and the
+         * question continues after the pointer */
+        static const sn_u8 ptrq[] = {0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+                                     0xC0, 0x12, 0, 1, 0, 1, /* name -> offset 18, QTYPE A, QCLASS IN */
+                                     3, 'w', 'w', 'w', 6, 'g', 'o', 'o', 'g', 'l', 'e', 3, 'c', 'o', 'm', 0};
+        char n[SN_MAX_NAME + 1];
+        sn_u16 qt;
+        sn_size qe;
+        CHECK(sn_parse_dns_query(ptrq, sizeof(ptrq), n, &qt, &qe) == SN_OK);
+        CHECK(strcmp(n, "www.google.com") == 0 && qt == 1 && qe == 18);
+        CHECK(sn_dns_question_compressed(ptrq, qe));
+        /* a label, then a pointer to the rest */
+        static const sn_u8 mixed[] = {0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+                                      1, 'x', 0xC0, 0x14, 0, 28, 0, 1, 4, 'n', 'i', 'p', 0};
+        CHECK(sn_parse_dns_query(mixed, sizeof(mixed), n, &qt, &qe) == SN_OK);
+        CHECK(strcmp(n, "x.nip") == 0 && qt == 28 && qe == 20 && sn_dns_question_compressed(mixed, qe));
+        /* loops, pointers into the header or past the end */
+        static const sn_u8 loop[] = {0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0x0C, 0, 1, 0, 1};
+        CHECK(sn_parse_dns_query(loop, sizeof(loop), n, &qt, &qe) == SN_MALFORMED);
+        static const sn_u8 hdr[] = {0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0x02, 0, 1, 0, 1};
+        CHECK(sn_parse_dns_query(hdr, sizeof(hdr), n, &qt, &qe) == SN_MALFORMED);
+        static const sn_u8 past[] = {0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0x40, 0, 1, 0, 1};
+        CHECK(sn_parse_dns_query(past, sizeof(past), n, &qt, &qe) == SN_MALFORMED);
+        /* a plain question is not compressed, even with a high byte at its end */
+        static const sn_u8 plain[] = {0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 2, 'a', 0xC3, 0, 0, 1, 0, 1};
+        CHECK(sn_parse_dns_query(plain, sizeof(plain), n, &qt, &qe) == SN_OK && !sn_dns_question_compressed(plain, qe));
+    }
+
     unsigned char q[600], r[600];
     char name[SN_MAX_NAME + 1];
     sn_u16 qtype;
@@ -336,9 +365,9 @@ static void test_dns(void) {
     /* a label containing '.' is not rendered as two labels */
     unsigned char dotted[] = {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 8, 'e', 'v', 'i', 'l', '.', 'c', 'o', 'm', 0, 0, 1, 0, 1};
     CHECK(sn_parse_dns_query(dotted, sizeof(dotted), name, &qtype, &qend) == SN_NOT_MATCH);
-    /* compression pointer in the question */
+    /* compression pointer to itself: a loop */
     unsigned char ptr[] = {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 12, 0, 1, 0, 1};
-    CHECK(sn_parse_dns_query(ptr, sizeof(ptr), name, &qtype, &qend) == SN_NOT_MATCH);
+    CHECK(sn_parse_dns_query(ptr, sizeof(ptr), name, &qtype, &qend) == SN_MALFORMED);
     /* root name */
     unsigned char root[] = {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1};
     CHECK(sn_parse_dns_query(root, sizeof(root), name, &qtype, &qend) == SN_OK && name[0] == 0);
