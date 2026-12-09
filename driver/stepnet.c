@@ -451,13 +451,19 @@ static void SnDecideLocked(UINT16 family, const UINT8 *addr, UINT16 rport, UINT8
     if (d->IsAgent) {
         return;
     }
+    BOOLEAN ipOnly = FALSE;
+    UINT8 m = SnMatchRulesLocked(family, addr, rport, proto, &ipOnly);
+    BOOLEAN enforcing = d->Mode == STEPNET_MODE_ALLOWLIST || d->Mode == STEPNET_MODE_DENYLIST;
+    if (enforcing && m == STEPNET_RULE_BLOCK) {
+        d->Block = TRUE; /* a block rule wins even over a configured proxy */
+        d->Reason = STEPNET_REASON_BLOCK_RULE;
+        return;
+    }
     if (proto == 6 && SnIsProxyLocked(family, addr, rport)) {
         d->Reason = STEPNET_REASON_PROXY; /* requests are checked in the stream, in every mode */
         d->Inspect = SN_KIND_PROXY;
         return;
     }
-    BOOLEAN ipOnly = FALSE;
-    UINT8 m = SnMatchRulesLocked(family, addr, rport, proto, &ipOnly);
     if (d->Mode == STEPNET_MODE_ALLOWLIST || d->Mode == STEPNET_MODE_DENYLIST) {
         if (m == STEPNET_RULE_BLOCK) {
             d->Block = TRUE;
