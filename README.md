@@ -67,6 +67,15 @@ cmd/stepnetctl/           lab tool: load the driver, push a policy, print events
 * Driver: CI (`windows-2022`, WDK 10.0.26100) runs
   `msbuild driver\stepnet.vcxproj /p:Configuration=Release /p:Platform=x64` and test-signs the result.
 
+## Known limits
+
+* **Connections opened before the driver loaded are not name-checked.** The TLS name / HTTP Host
+  is read from a connection's first bytes, so only connections that start while the driver is
+  loaded are tracked, and `IOCTL_STEPNET_REAUTHORIZE` closes only those (plus whatever the
+  address rules block: Windows re-checks every open connection's address). An already open
+  connection to a name blocked later keeps working until it ends. Accepted for the firewall
+  (see its ADR 0010); the agent loads the driver at service start, before any job runs.
+
 ## Branches
 
 Same flow as agent-windows and ondevice-firewall-windows: feature branch -> PR to `int` -> PR from
