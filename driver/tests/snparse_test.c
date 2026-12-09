@@ -316,7 +316,7 @@ static void test_dns(void) {
         CHECK(sn_dns_question_compressed(ptrq, qe));
         /* a label, then a pointer to the rest */
         static const sn_u8 mixed[] = {0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
-                                      1, 'x', 0xC0, 0x14, 0, 28, 0, 1, 4, 'n', 'i', 'p', 0};
+                                      1, 'x', 0xC0, 0x14, 0, 28, 0, 1, 3, 'n', 'i', 'p', 0};
         CHECK(sn_parse_dns_query(mixed, sizeof(mixed), n, &qt, &qe) == SN_OK);
         CHECK(strcmp(n, "x.nip") == 0 && qt == 28 && qe == 20 && sn_dns_question_compressed(mixed, qe));
         /* loops, pointers into the header or past the end */
