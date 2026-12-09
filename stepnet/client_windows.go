@@ -134,6 +134,17 @@ func (c *Client) SetRules(rules ...Rule) error {
 	return err
 }
 
+// Apply sets the parts of the policy p names in one step: they all take effect
+// together, or (on any error) none does and the policy in force stays.
+func (c *Client) Apply(p Policy) error {
+	b, err := encodePolicy(p)
+	if err != nil {
+		return err
+	}
+	_, err = c.ioctl(ioctlApply, b, nil)
+	return err
+}
+
 // Reauthorize applies the current policy to open connections: flows whose name
 // is now denied are aborted, and Windows re-checks every open connection's
 // address. Call it after changing rules or names.

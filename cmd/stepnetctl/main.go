@@ -141,14 +141,6 @@ func watch(args []string) {
 		}
 		ps = append(ps, ap)
 	}
-	if err := c.Reset(); err != nil {
-		die(err)
-	}
-	if len(rules) > 0 {
-		if err := c.AddRules(rules...); err != nil {
-			die(err)
-		}
-	}
 	var ns []stepnet.Name
 	for _, n := range names {
 		ns = append(ns, stepnet.Name{Name: n})
@@ -165,12 +157,6 @@ func watch(args []string) {
 	for _, n := range exemptNames {
 		ns = append(ns, stepnet.Name{Name: n, Action: stepnet.NameExempt})
 	}
-	if err := c.SetNames(ns); err != nil {
-		die(err)
-	}
-	if err := c.SetProxies(ps); err != nil {
-		die(err)
-	}
 	var flags uint32
 	if *checkNames {
 		flags |= stepnet.FlagCheckNames
@@ -181,7 +167,9 @@ func watch(args []string) {
 	if *matchOnly {
 		flags |= stepnet.FlagMatchEventsOnly
 	}
-	if err := c.SetConfig(stepnet.Config{Mode: m, Flags: flags, Lease: *lease, AgentPID: uint32(os.Getpid())}); err != nil {
+	cfg := stepnet.Config{Mode: m, Flags: flags, Lease: *lease, AgentPID: uint32(os.Getpid())}
+	if err := c.Apply(stepnet.Policy{Config: &cfg, RulesChange: stepnet.RulesReplace, Rules: rules,
+		SetNames: true, Names: ns, SetProxies: true, Proxies: ps}); err != nil {
 		die(err)
 	}
 	fmt.Printf("watching (mode=%s rules=%d names=%d proxies=%d); Ctrl+C resets the driver\n", *mode, len(rules), len(ns), len(ps))
@@ -242,20 +230,14 @@ func policy(args []string) {
 	add(globalNames, stepnet.NameBlock, true)
 	add(auditNames, stepnet.NameAudit, false)
 	add(exemptNames, stepnet.NameExempt, false)
-	// validate everything before the first change: a bad name must not leave
-	// the rules replaced and the names unchanged
-	if err := stepnet.ValidateNames(ns); err != nil {
-		die(err)
-	}
 	c, err := stepnet.Open()
 	if err != nil {
 		die(err)
 	}
 	defer c.Close()
-	if err := c.SetRules(rules...); err != nil {
-		die(err)
-	}
-	if err := c.SetNames(ns); err != nil {
+	// rules and names in one step: on any error (a bad name) the driver keeps the
+	// policy it had, never new rules with old names
+	if err := c.Apply(stepnet.Policy{RulesChange: stepnet.RulesReplace, Rules: rules, SetNames: true, Names: ns}); err != nil {
 		die(err)
 	}
 	if err := c.Reauthorize(); err != nil {

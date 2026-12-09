@@ -18,7 +18,7 @@ import (
 )
 
 // ProtocolVersion must equal STEPNET_PROTOCOL_VERSION in stepnet_shared.h.
-const ProtocolVersion = 3
+const ProtocolVersion = 4
 
 // DevicePath is the user-mode path of the driver's control device.
 const DevicePath = `\\.\StepNet`
@@ -39,6 +39,16 @@ var (
 	ioctlGetStats   = ctlCode(8)
 	ioctlSetRules   = ctlCode(9)
 	ioctlReauth     = ctlCode(10)
+	ioctlApply      = ctlCode(11)
+)
+
+// STEPNET_POLICY.Parts
+const (
+	applyConfig      = 0x1
+	applyRules       = 0x2
+	applyRulesAppend = 0x4
+	applyNames       = 0x8
+	applyProxies     = 0x10
 )
 
 // Mode is the driver's enforcement mode.
@@ -101,6 +111,9 @@ const (
 	ReasonNameBlocked  = 11 // denylist: a NameBlock name matched
 	ReasonNameGlobal   = 12 // denylist: a global-blocklist NameBlock name matched
 	ReasonNameAudited  = 13 // denylist: a NameAudit name matched (allowed)
+	// ReasonBatchDropped: an allowed DNS query sent in one batch with a blocked one;
+	// the driver drops the batch as a whole, so this query was dropped too.
+	ReasonBatchDropped = 14
 
 	NameNone          = 0
 	NameTLSSNI        = 1
@@ -216,8 +229,11 @@ type Stats struct {
 	DNSQueries     uint64 // DNS queries read (UDP and TCP)
 	DNSBlocked     uint64 // answered NXDOMAIN / connection dropped
 	ActiveFlows    uint64 // flow contexts allocated now
-	Mode           uint32
-	LeaseExpired   uint32
+	// DNSBatchDropped: allowed DNS queries dropped because a blocked one was sent
+	// in the same batch (see ReasonBatchDropped).
+	DNSBatchDropped uint64
+	Mode            uint32
+	LeaseExpired    uint32
 }
 
 // Event is one decoded STEPNET_EVENT.
@@ -244,7 +260,99 @@ var (
 	sizeProxy  = binary.Size(wireProxy{})
 	sizeEvent  = binary.Size(wireEvent{})
 	sizeStats  = binary.Size(Stats{})
+	sizePolicy = binary.Size(wirePolicy{})
 )
+
+// wirePolicy is STEPNET_POLICY (the header of IOCTL_STEPNET_APPLY_POLICY).
+type wirePolicy struct {
+	Version    uint32
+	Parts      uint32
+	RuleCount  uint32
+	NameCount  uint32
+	ProxyCount uint32
+	Reserved   uint32
+	Config     wireConfig
+}
+
+// RulesChange says what Policy.Rules does to the rules the driver holds.
+type RulesChange int
+
+const (
+	RulesKeep    RulesChange = iota // Rules is ignored; the rules held stay
+	RulesReplace                    // the rules held are replaced by Rules (none: no rules)
+	RulesAppend                     // Rules are added to the rules held
+)
+
+// Policy is one IOCTL_STEPNET_APPLY_POLICY call. Every part it sets takes effect
+// at once, or none does: on any error the policy the driver held stays in force.
+type Policy struct {
+	Config      *Config // nil: keep
+	RulesChange RulesChange
+	Rules       []Rule
+	SetNames    bool // replace the names with Names (none: no names)
+	Names       []Name
+	SetProxies  bool // replace the proxies with Proxies
+	Proxies     []netip.AddrPort
+}
+
+func encodePolicy(p Policy) ([]byte, error) {
+	var h wirePolicy
+	h.Version = ProtocolVersion
+	var body bytes.Buffer
+	if p.Config != nil {
+		b, err := encodeConfig(*p.Config)
+		if err != nil {
+			return nil, err
+		}
+		h.Parts |= applyConfig
+		_ = binary.Read(bytes.NewReader(b), binary.LittleEndian, &h.Config)
+	}
+	switch p.RulesChange {
+	case RulesKeep:
+		if len(p.Rules) != 0 {
+			return nil, fmt.Errorf("stepnet: %d rules with RulesKeep", len(p.Rules))
+		}
+	case RulesReplace, RulesAppend:
+		if len(p.Rules) > MaxRules {
+			return nil, fmt.Errorf("stepnet: %d rules, max %d", len(p.Rules), MaxRules)
+		}
+		b, err := encodeRules(p.Rules)
+		if err != nil {
+			return nil, err
+		}
+		h.Parts |= applyRules
+		if p.RulesChange == RulesAppend {
+			h.Parts = h.Parts&^applyRules | applyRulesAppend
+		}
+		h.RuleCount = uint32(len(p.Rules))
+		body.Write(b)
+	default:
+		return nil, fmt.Errorf("stepnet: unknown RulesChange %d", p.RulesChange)
+	}
+	if p.SetNames {
+		b, err := encodeNames(p.Names)
+		if err != nil {
+			return nil, err
+		}
+		h.Parts |= applyNames
+		h.NameCount = uint32(len(p.Names))
+		body.Write(b)
+	} else if len(p.Names) != 0 {
+		return nil, fmt.Errorf("stepnet: %d names without SetNames", len(p.Names))
+	}
+	if p.SetProxies {
+		b, err := encodeProxies(p.Proxies)
+		if err != nil {
+			return nil, err
+		}
+		h.Parts |= applyProxies
+		h.ProxyCount = uint32(len(p.Proxies))
+		body.Write(b)
+	} else if len(p.Proxies) != 0 {
+		return nil, fmt.Errorf("stepnet: %d proxies without SetProxies", len(p.Proxies))
+	}
+	return append(encode(h), body.Bytes()...), nil
+}
 
 func encode(v any) []byte {
 	var b bytes.Buffer

@@ -10,8 +10,8 @@ import (
 
 // Sizes must match the C_ASSERTs in driver/stepnet.c.
 func TestWireSizes(t *testing.T) {
-	for name, got := range map[string]int{"config": sizeConfig, "rule": sizeRule, "name": sizeName, "proxy": sizeProxy, "event": sizeEvent, "stats": sizeStats} {
-		want := map[string]int{"config": 24, "rule": 24, "name": 264, "proxy": 20, "event": 568, "stats": 80}[name]
+	for name, got := range map[string]int{"config": sizeConfig, "rule": sizeRule, "name": sizeName, "proxy": sizeProxy, "event": sizeEvent, "stats": sizeStats, "policy": sizePolicy} {
+		want := map[string]int{"config": 24, "rule": 24, "name": 264, "proxy": 20, "event": 568, "stats": 88, "policy": 48}[name]
 		if got != want {
 			t.Errorf("%s: size %d, want %d", name, got, want)
 		}
@@ -135,5 +135,64 @@ func TestNameActions(t *testing.T) {
 	}
 	if !ValidName("_dmarc.example.com") || ValidName("Example.com") {
 		t.Error("ValidName")
+	}
+}
+
+// TestEncodePolicy: the APPLY_POLICY layout is the header, then rules, names and
+// proxies, with Parts naming what the call replaces (stepnet_shared.h).
+func TestEncodePolicy(t *testing.T) {
+	cfg := Config{Mode: ModeDenylist, Flags: FlagInspectDNS, Lease: 30 * time.Second, AgentPID: 9}
+	b, err := encodePolicy(Policy{
+		Config:      &cfg,
+		RulesChange: RulesReplace,
+		Rules:       []Rule{{Prefix: netip.MustParsePrefix("10.0.0.0/8")}, {Prefix: netip.MustParsePrefix("1.2.3.4/32"), Block: true}},
+		SetNames:    true,
+		Names:       []Name{{Name: "evil.com", Action: NameBlock}},
+		SetProxies:  true,
+		Proxies:     []netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:8080")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u32 := func(o int) uint32 { return binary.LittleEndian.Uint32(b[o:]) }
+	if len(b) != 48+2*24+264+20 {
+		t.Fatalf("length %d", len(b))
+	}
+	if u32(0) != ProtocolVersion || u32(4) != applyConfig|applyRules|applyNames|applyProxies ||
+		u32(8) != 2 || u32(12) != 1 || u32(16) != 1 || u32(20) != 0 {
+		t.Fatalf("header % x", b[:24])
+	}
+	if u32(24) != ProtocolVersion || u32(28) != uint32(ModeDenylist) || u32(36) != 30000 {
+		t.Fatalf("config % x", b[24:48])
+	}
+	if b[48] != familyV4 || b[48+2] != 8 || b[48+24+3] != ruleBlock { // rules follow the header
+		t.Fatalf("rules % x", b[48:96])
+	}
+	if string(b[96+8:96+16]) != "evil.com" { // then names
+		t.Fatalf("names % x", b[96:112])
+	}
+	if binary.LittleEndian.Uint16(b[96+264+2:]) != 8080 { // then proxies
+		t.Fatalf("proxies % x", b[96+264:])
+	}
+
+	b, err = encodePolicy(Policy{RulesChange: RulesAppend, Rules: []Rule{{Prefix: netip.MustParsePrefix("::1/128")}}})
+	if err != nil || binary.LittleEndian.Uint32(b[4:]) != applyRulesAppend || len(b) != 48+24 {
+		t.Fatalf("append: % x %v", b, err)
+	}
+	b, err = encodePolicy(Policy{RulesChange: RulesReplace}) // no rules = clear them
+	if err != nil || binary.LittleEndian.Uint32(b[4:]) != applyRules || len(b) != 48 {
+		t.Fatalf("clear: % x %v", b, err)
+	}
+	for name, p := range map[string]Policy{
+		"rules without change": {Rules: []Rule{{Prefix: netip.MustParsePrefix("10.0.0.0/8")}}},
+		"names without set":    {Names: []Name{{Name: "a.com"}}},
+		"proxies without set":  {Proxies: []netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:1")}},
+		"bad name":             {SetNames: true, Names: []Name{{Name: "a..com"}}},
+		"bad config":           {Config: &Config{Mode: 9}},
+		"too many rules":       {RulesChange: RulesReplace, Rules: make([]Rule, MaxRules+1)},
+	} {
+		if _, err := encodePolicy(p); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

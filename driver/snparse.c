@@ -995,3 +995,155 @@ void sn_nametab_lookup(const sn_nametab *t, const char *name, sn_u16 port, sn_na
         }
     }
 }
+
+/* ------------------------------------------------------------ IP rules ---- */
+
+static sn_u32 sn_addr_bytes(sn_u16 family) { return family == SN_FAMILY_V4 ? 4u : 16u; }
+
+int sn_rule_entry_valid(const sn_rule_entry *r) {
+    if (r->family != SN_FAMILY_V4 && r->family != SN_FAMILY_V6) {
+        return 0;
+    }
+    if (r->action != SN_RULE_ALLOW && r->action != SN_RULE_BLOCK) {
+        return 0;
+    }
+    if (r->plen > (r->family == SN_FAMILY_V4 ? 32 : 128)) {
+        return 0;
+    }
+    return (r->flags & ~SN_RULE_FLAG_IP_ONLY) == 0;
+}
+
+/* addr with the bits past plen cleared (and bytes past the family's length) */
+static void sn_mask_addr(sn_u8 out[16], const sn_u8 *addr, sn_u16 family, sn_u32 plen) {
+    sn_u32 nb = sn_addr_bytes(family);
+    for (sn_u32 i = 0; i < 16; i++) {
+        sn_u8 b = i < nb ? addr[i] : 0;
+        if (plen >= (i + 1) * 8) {
+            out[i] = b;
+        } else if (plen > i * 8) {
+            out[i] = (sn_u8)(b & (sn_u8)(0xFF << (8 - (plen - i * 8))));
+        } else {
+            out[i] = 0;
+        }
+    }
+}
+
+static int sn_addr_cmp(const sn_u8 *a, const sn_u8 *b) {
+    for (int i = 0; i < 16; i++) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i] ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+static int sn_rule_cmp(const sn_rule_entry *a, const sn_rule_entry *b) {
+    if (a->family != b->family) {
+        return a->family < b->family ? -1 : 1;
+    }
+    if (a->plen != b->plen) {
+        return a->plen < b->plen ? -1 : 1;
+    }
+    return sn_addr_cmp(a->addr, b->addr);
+}
+
+static void sn_rule_swap(sn_rule_entry *a, sn_rule_entry *b) {
+    sn_rule_entry t = *a;
+    *a = *b;
+    *b = t;
+}
+
+/* heap sort: no recursion, no allocation, O(n log n) whatever the input */
+static void sn_rule_sift(sn_rule_entry *e, sn_u32 root, sn_u32 n) {
+    for (;;) {
+        sn_u32 c = 2 * root + 1;
+        if (c >= n) {
+            return;
+        }
+        if (c + 1 < n && sn_rule_cmp(&e[c], &e[c + 1]) < 0) {
+            c++;
+        }
+        if (sn_rule_cmp(&e[root], &e[c]) >= 0) {
+            return;
+        }
+        sn_rule_swap(&e[root], &e[c]);
+        root = c;
+    }
+}
+
+void sn_ruletab_build(sn_ruletab *t, sn_rule_entry *e, sn_u32 n, sn_rule_group *groups) {
+    for (sn_u32 i = 0; i < n; i++) {
+        sn_u8 m[16];
+        sn_mask_addr(m, e[i].addr, e[i].family, e[i].plen);
+        for (int k = 0; k < 16; k++) {
+            e[i].addr[k] = m[k];
+        }
+    }
+    for (sn_u32 i = n / 2; i-- > 0;) {
+        sn_rule_sift(e, i, n);
+    }
+    for (sn_u32 end = n; end > 1; end--) {
+        sn_rule_swap(&e[0], &e[end - 1]);
+        sn_rule_sift(e, 0, end - 1);
+    }
+    sn_u32 ng = 0;
+    for (sn_u32 i = 0; i < n; i++) {
+        if (ng == 0 || groups[ng - 1].family != e[i].family || groups[ng - 1].plen != e[i].plen) {
+            if (ng == SN_RULE_MAX_GROUPS) {
+                break; /* cannot happen with valid entries */
+            }
+            groups[ng].family = e[i].family;
+            groups[ng].plen = e[i].plen;
+            groups[ng].reserved = 0;
+            groups[ng].start = i;
+            ng++;
+        }
+        groups[ng - 1].end = i + 1;
+    }
+    t->e = e;
+    t->n = n;
+    t->g = groups;
+    t->ngroups = ng;
+}
+
+sn_u8 sn_ruletab_lookup(const sn_ruletab *t, sn_u16 family, const sn_u8 *addr, sn_u16 port, sn_u8 proto,
+                        int *ip_only) {
+    sn_u8 result = 0;
+    *ip_only = 0;
+    if (t == 0) {
+        return 0;
+    }
+    for (sn_u32 gi = 0; gi < t->ngroups; gi++) {
+        const sn_rule_group *g = &t->g[gi];
+        if (g->family != family) {
+            continue;
+        }
+        sn_u8 key[16];
+        sn_mask_addr(key, addr, family, g->plen);
+        /* first entry >= key */
+        sn_u32 lo = g->start, hi = g->end;
+        while (lo < hi) {
+            sn_u32 mid = lo + (hi - lo) / 2;
+            if (sn_addr_cmp(t->e[mid].addr, key) < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        for (sn_u32 i = lo; i < g->end && sn_addr_cmp(t->e[i].addr, key) == 0; i++) {
+            const sn_rule_entry *r = &t->e[i];
+            if ((r->port != 0 && r->port != port) || (r->proto != 0 && r->proto != proto)) {
+                continue;
+            }
+            if (r->action == SN_RULE_BLOCK) {
+                *ip_only = 0;
+                return SN_RULE_BLOCK;
+            }
+            result = SN_RULE_ALLOW;
+            if (r->flags & SN_RULE_FLAG_IP_ONLY) {
+                *ip_only = 1;
+            }
+        }
+    }
+    return result;
+}

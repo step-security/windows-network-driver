@@ -11,7 +11,7 @@
 #ifndef STEPNET_SHARED_H
 #define STEPNET_SHARED_H
 
-#define STEPNET_PROTOCOL_VERSION 3
+#define STEPNET_PROTOCOL_VERSION 4
 
 #define STEPNET_NT_DEVICE_NAME L"\\Device\\StepNet"
 #define STEPNET_DOS_DEVICE_NAME L"\\DosDevices\\StepNet"
@@ -32,6 +32,16 @@
 #define IOCTL_STEPNET_SET_RULES STEPNET_CTL(9)   /* in: STEPNET_RULE[] (replaces, atomically) */
 #define IOCTL_STEPNET_REAUTHORIZE STEPNET_CTL(10) /* asks Windows to re-check open connections against
                                                      the current policy (call after a policy change) */
+#define IOCTL_STEPNET_APPLY_POLICY STEPNET_CTL(11) /* in: STEPNET_POLICY + its arrays. All parts take effect
+                                                      together, or (any error) none does: the policy in
+                                                      force before the call stays in force. */
+
+/* STEPNET_POLICY.Parts: what the call replaces; the rest is kept */
+#define STEPNET_APPLY_CONFIG 0x1       /* Config */
+#define STEPNET_APPLY_RULES 0x2        /* the rules, replaced by the ones sent (none = no rules) */
+#define STEPNET_APPLY_RULES_APPEND 0x4 /* the rules sent are added to the ones held (not with RULES) */
+#define STEPNET_APPLY_NAMES 0x8        /* the names, replaced */
+#define STEPNET_APPLY_PROXIES 0x10     /* the proxies, replaced */
 
 /* STEPNET_CONFIG.Mode */
 #define STEPNET_MODE_OBSERVE 0   /* report only, never block */
@@ -106,6 +116,19 @@ typedef struct _STEPNET_PROXY {
     UINT8 Addr[16];
 } STEPNET_PROXY; /* 20 bytes */
 
+/* IOCTL_STEPNET_APPLY_POLICY input: this header, then RuleCount STEPNET_RULE, then
+ * NameCount STEPNET_NAME, then ProxyCount STEPNET_PROXY, nothing else. Counts of
+ * parts not in Parts must be 0. */
+typedef struct _STEPNET_POLICY {
+    UINT32 Version;        /* STEPNET_PROTOCOL_VERSION */
+    UINT32 Parts;          /* STEPNET_APPLY_* */
+    UINT32 RuleCount;
+    UINT32 NameCount;
+    UINT32 ProxyCount;
+    UINT32 Reserved;       /* 0 */
+    STEPNET_CONFIG Config; /* with STEPNET_APPLY_CONFIG; renews the lease like SET_CONFIG */
+} STEPNET_POLICY;          /* 48 bytes */
+
 /* STEPNET_EVENT.Type */
 #define STEPNET_EVENT_CONNECT 1 /* an outbound connection / first datagram (ALE connect) */
 #define STEPNET_EVENT_NAME 2    /* a name read from the stream (SNI, Host, proxy request) */
@@ -129,6 +152,8 @@ typedef struct _STEPNET_PROXY {
 #define STEPNET_REASON_NAME_BLOCKED 11  /* denylist: a BLOCK name matched */
 #define STEPNET_REASON_NAME_GLOBAL 12   /* denylist: a global-blocklist BLOCK name matched */
 #define STEPNET_REASON_NAME_AUDITED 13  /* denylist: an AUDIT name matched (allowed) */
+#define STEPNET_REASON_BATCH_DROPPED 14 /* an allowed DNS query sent in one batch with a blocked one:
+                                           the batch is dropped as a whole, so this query was too */
 
 /* STEPNET_EVENT.NameKind */
 #define STEPNET_NAME_NONE 0
@@ -168,9 +193,10 @@ typedef struct _STEPNET_STATS {
     UINT64 DnsQueries;  /* DNS queries read (UDP and TCP) */
     UINT64 DnsBlocked;  /* answered with NXDOMAIN / connection dropped */
     UINT64 ActiveFlows; /* flow contexts allocated now (inspected flows not yet closed) */
+    UINT64 DnsBatchDropped; /* allowed DNS queries dropped with a blocked one sent in the same batch */
     UINT32 Mode;
     UINT32 LeaseExpired;
-} STEPNET_STATS; /* 80 bytes */
+} STEPNET_STATS; /* 88 bytes */
 
 #pragma pack(pop)
 

@@ -477,6 +477,139 @@ static void test_nametab(void) {
     CHECK(!m.found);
 }
 
+/* The driver's earlier linear rule scan, kept as the reference for sn_ruletab. */
+static int in_prefix(const sn_u8 *a, const sn_u8 *net, unsigned bits, unsigned maxbits) {
+    if (bits > maxbits) {
+        bits = maxbits;
+    }
+    unsigned full = bits / 8, rem = bits % 8;
+    if (full && memcmp(a, net, full) != 0) {
+        return 0;
+    }
+    if (rem) {
+        sn_u8 m = (sn_u8)(0xFF << (8 - rem));
+        if ((a[full] & m) != (net[full] & m)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static sn_u8 linear_match(const sn_rule_entry *r, int n, sn_u16 fam, const sn_u8 *a, sn_u16 port, sn_u8 proto,
+                          int *ip_only) {
+    sn_u8 res = 0;
+    *ip_only = 0;
+    for (int i = 0; i < n; i++) {
+        if (r[i].family != fam || (r[i].port && r[i].port != port) || (r[i].proto && r[i].proto != proto) ||
+            !in_prefix(a, r[i].addr, r[i].plen, fam == SN_FAMILY_V4 ? 32 : 128)) {
+            continue;
+        }
+        if (r[i].action == SN_RULE_BLOCK) {
+            *ip_only = 0;
+            return SN_RULE_BLOCK;
+        }
+        res = SN_RULE_ALLOW;
+        if (r[i].flags & SN_RULE_FLAG_IP_ONLY) {
+            *ip_only = 1;
+        }
+    }
+    return res;
+}
+
+static sn_rule_entry rule4(const char *dotted, int plen, int action, int port, int flags) {
+    sn_rule_entry r;
+    memset(&r, 0, sizeof(r));
+    unsigned a, b, c, d;
+    sscanf(dotted, "%u.%u.%u.%u", &a, &b, &c, &d);
+    r.family = SN_FAMILY_V4;
+    r.addr[0] = (sn_u8)a, r.addr[1] = (sn_u8)b, r.addr[2] = (sn_u8)c, r.addr[3] = (sn_u8)d;
+    r.plen = (sn_u8)plen;
+    r.action = (sn_u8)action;
+    r.port = (sn_u16)port;
+    r.flags = (sn_u8)flags;
+    return r;
+}
+
+static void test_ruletab(void) {
+    sn_rule_entry e[6];
+    e[0] = rule4("10.0.0.0", 8, SN_RULE_ALLOW, 0, SN_RULE_FLAG_IP_ONLY);
+    e[1] = rule4("10.1.2.3", 32, SN_RULE_BLOCK, 0, 0);
+    e[2] = rule4("140.82.112.4", 32, SN_RULE_ALLOW, 443, 0);
+    e[3] = rule4("1.2.3.99", 24, SN_RULE_ALLOW, 0, 0); /* host bits are ignored */
+    e[4] = rule4("0.0.0.0", 0, SN_RULE_ALLOW, 53, SN_RULE_FLAG_IP_ONLY);
+    e[5] = rule4("9.9.9.9", 33, SN_RULE_ALLOW, 0, 0);
+    for (int i = 0; i < 5; i++) {
+        CHECK(sn_rule_entry_valid(&e[i]));
+    }
+    CHECK(!sn_rule_entry_valid(&e[5])); /* /33 */
+    sn_rule_group g[SN_RULE_MAX_GROUPS];
+    sn_ruletab t;
+    sn_ruletab_build(&t, e, 5, g);
+    int ipo;
+    sn_u8 a[16] = {10, 9, 9, 9};
+    CHECK(sn_ruletab_lookup(&t, SN_FAMILY_V4, a, 80, 6, &ipo) == SN_RULE_ALLOW && ipo);
+    sn_u8 b[16] = {10, 1, 2, 3};
+    CHECK(sn_ruletab_lookup(&t, SN_FAMILY_V4, b, 80, 6, &ipo) == SN_RULE_BLOCK && !ipo); /* block wins */
+    sn_u8 c[16] = {140, 82, 112, 4};
+    CHECK(sn_ruletab_lookup(&t, SN_FAMILY_V4, c, 443, 6, &ipo) == SN_RULE_ALLOW && !ipo);
+    CHECK(sn_ruletab_lookup(&t, SN_FAMILY_V4, c, 80, 6, &ipo) == 0);
+    sn_u8 d[16] = {1, 2, 3, 200};
+    CHECK(sn_ruletab_lookup(&t, SN_FAMILY_V4, d, 80, 6, &ipo) == SN_RULE_ALLOW);
+    sn_u8 x[16] = {8, 8, 8, 8};
+    CHECK(sn_ruletab_lookup(&t, SN_FAMILY_V4, x, 53, 17, &ipo) == SN_RULE_ALLOW && ipo); /* /0 */
+    CHECK(sn_ruletab_lookup(&t, SN_FAMILY_V6, x, 53, 17, &ipo) == 0); /* other family */
+    sn_ruletab_build(&t, e, 0, g);
+    CHECK(sn_ruletab_lookup(&t, SN_FAMILY_V4, a, 80, 6, &ipo) == 0);
+
+    /* random rules and addresses: same verdict as the linear scan */
+    static sn_rule_entry r[3000], sorted[3000];
+    unsigned seed = 7;
+#define RND() (seed = seed * 1103515245u + 12345u, (seed >> 8))
+    for (int round = 0; round < 40; round++) {
+        int n = (int)(RND() % 3000);
+        for (int i = 0; i < n; i++) {
+            memset(&r[i], 0, sizeof(r[i]));
+            r[i].family = RND() % 3 ? SN_FAMILY_V4 : SN_FAMILY_V6;
+            int max = r[i].family == SN_FAMILY_V4 ? 32 : 128;
+            int pick = (int)(RND() % 6);
+            r[i].plen = (sn_u8)(pick == 0 ? 0 : pick < 3 ? max : (int)(RND() % (max + 1)));
+            for (int k = 0; k < 16; k++) {
+                r[i].addr[k] = (sn_u8)(k < 2 ? RND() % 4 : RND()); /* few distinct top bytes: overlaps */
+            }
+            r[i].action = RND() % 5 ? SN_RULE_ALLOW : SN_RULE_BLOCK;
+            r[i].port = (sn_u16)(RND() % 3 ? 0 : 443);
+            r[i].proto = (sn_u8)(RND() % 4 ? 0 : 6);
+            r[i].flags = (sn_u8)(RND() % 2);
+            CHECK(sn_rule_entry_valid(&r[i]));
+        }
+        memcpy(sorted, r, sizeof(r[0]) * (size_t)n);
+        sn_ruletab_build(&t, sorted, (sn_u32)n, g);
+        for (int q = 0; q < 2000; q++) {
+            sn_u8 addr[16];
+            sn_u16 fam = RND() % 3 ? SN_FAMILY_V4 : SN_FAMILY_V6;
+            if (n && q % 2) {
+                memcpy(addr, r[RND() % n].addr, 16); /* often inside a rule */
+                addr[15] ^= (sn_u8)(RND() % 2);
+            } else {
+                for (int k = 0; k < 16; k++) {
+                    addr[k] = (sn_u8)(k < 2 ? RND() % 4 : RND());
+                }
+            }
+            sn_u16 port = (sn_u16)(RND() % 2 ? 443 : 80);
+            sn_u8 proto = (sn_u8)(RND() % 2 ? 6 : 17);
+            int i1, i2;
+            sn_u8 want = linear_match(r, n, fam, addr, port, proto, &i1);
+            sn_u8 got = sn_ruletab_lookup(&t, fam, addr, port, proto, &i2);
+            if (want != got || i1 != i2) {
+                CHECK(want == got && i1 == i2);
+                round = 40;
+                break;
+            }
+        }
+    }
+#undef RND
+}
+
 int main(void) {
     test_tls();
     test_http();
@@ -484,6 +617,7 @@ int main(void) {
     test_names();
     test_dns();
     test_nametab();
+    test_ruletab();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

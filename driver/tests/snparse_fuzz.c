@@ -96,6 +96,30 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
         }
     }
+    /* IP rules carved from the input: the index must agree with a direct check of
+     * each rule against its own address (that rule, or a block, must match) */
+    if (size >= 24) {
+        sn_rule_entry re[8];
+        sn_rule_group rg[SN_RULE_MAX_GROUPS];
+        sn_u32 rn = 0;
+        for (size_t off = 0; off + 24 <= size && rn < 8; off += 24) {
+            memcpy(&re[rn], buf + off, 24);
+            re[rn].family = buf[off] & 1 ? SN_FAMILY_V6 : SN_FAMILY_V4;
+            if (sn_rule_entry_valid(&re[rn])) {
+                rn++;
+            }
+        }
+        sn_ruletab rt;
+        sn_ruletab_build(&rt, re, rn, rg);
+        for (sn_u32 i = 0; i < rn; i++) {
+            int ipo;
+            sn_u8 v = sn_ruletab_lookup(&rt, re[i].family, re[i].addr, re[i].port ? re[i].port : 1,
+                                        re[i].proto ? re[i].proto : 6, &ipo);
+            if (v == 0 || (re[i].action == SN_RULE_BLOCK && v != SN_RULE_BLOCK)) {
+                abort();
+            }
+        }
+    }
     r = sn_parse_http_request(buf, size, 8192, &req);
     if (r == SN_OK) {
         if (strlen(req.host) > SN_MAX_NAME || req.header_len > size) {

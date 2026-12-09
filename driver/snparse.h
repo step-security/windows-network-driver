@@ -192,4 +192,59 @@ typedef struct _sn_name_match {
  */
 void sn_nametab_lookup(const sn_nametab *t, const char *name, sn_u16 port, sn_name_match *m);
 
+/* ------------------------------------------------------------ IP rules ---- */
+
+#define SN_FAMILY_V4 2
+#define SN_FAMILY_V6 23
+#define SN_RULE_ALLOW 1
+#define SN_RULE_BLOCK 2
+#define SN_RULE_FLAG_IP_ONLY 0x1
+/* distinct (family, prefix length) groups: 0..32 for IPv4, 0..128 for IPv6 */
+#define SN_RULE_MAX_GROUPS (33 + 129)
+
+/* Same layout as STEPNET_RULE (checked in stepnet.c). */
+typedef struct _sn_rule_entry {
+    sn_u16 family; /* SN_FAMILY_* */
+    sn_u8 plen;    /* prefix length */
+    sn_u8 action;  /* SN_RULE_ALLOW / SN_RULE_BLOCK */
+    sn_u16 port;   /* 0 = any */
+    sn_u8 proto;   /* 0 = any */
+    sn_u8 flags;   /* SN_RULE_FLAG_* */
+    sn_u8 addr[16];
+} sn_rule_entry;
+
+typedef struct _sn_rule_group {
+    sn_u16 family;
+    sn_u8 plen;
+    sn_u8 reserved;
+    sn_u32 start, end; /* [start, end) in the sorted entries */
+} sn_rule_group;
+
+/*
+ * The IP rules, sorted by (family, prefix length, address) so a lookup is one
+ * binary search per prefix length in use: cost grows with the log of the rule
+ * count, not with the count (a policy change scans every flow with it).
+ */
+typedef struct _sn_ruletab {
+    const sn_rule_entry *e;
+    sn_u32 n;
+    const sn_rule_group *g;
+    sn_u32 ngroups;
+} sn_ruletab;
+
+/* Rule is well formed: known family and action, prefix length within the family, known flags. */
+int sn_rule_entry_valid(const sn_rule_entry *r);
+
+/* Sorts e in place (clearing address bits past the prefix) and fills groups
+ * (SN_RULE_MAX_GROUPS entries). The caller validated the entries. */
+void sn_ruletab_build(sn_ruletab *t, sn_rule_entry *e, sn_u32 n, sn_rule_group *groups);
+
+/*
+ * Matches (family, addr, port, proto): SN_RULE_BLOCK if any block rule matches,
+ * else SN_RULE_ALLOW if an allow rule does, else 0. *ip_only is set when a
+ * matching allow rule carries SN_RULE_FLAG_IP_ONLY (always 0 for a block).
+ */
+sn_u8 sn_ruletab_lookup(const sn_ruletab *t, sn_u16 family, const sn_u8 *addr, sn_u16 port, sn_u8 proto,
+                        int *ip_only);
+
 #endif
