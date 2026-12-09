@@ -167,9 +167,10 @@ typedef struct _STEPNET_STATS {
     UINT64 FlowsInspected;
     UINT64 DnsQueries;  /* DNS queries read (UDP and TCP) */
     UINT64 DnsBlocked;  /* answered with NXDOMAIN / connection dropped */
+    UINT64 ActiveFlows; /* flow contexts allocated now (inspected flows not yet closed) */
     UINT32 Mode;
     UINT32 LeaseExpired;
-} STEPNET_STATS; /* 72 bytes */
+} STEPNET_STATS; /* 80 bytes */
 
 #pragma pack(pop)
 

@@ -215,6 +215,7 @@ type Stats struct {
 	FlowsInspected uint64
 	DNSQueries     uint64 // DNS queries read (UDP and TCP)
 	DNSBlocked     uint64 // answered NXDOMAIN / connection dropped
+	ActiveFlows    uint64 // flow contexts allocated now
 	Mode           uint32
 	LeaseExpired   uint32
 }

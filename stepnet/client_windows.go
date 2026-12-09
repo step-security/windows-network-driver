@@ -121,7 +121,6 @@ func (c *Client) AddRules(rules ...Rule) error {
 	return nil
 }
 
-
 // SetRules replaces all address rules in one step (no window with a partial list).
 func (c *Client) SetRules(rules ...Rule) error {
 	if len(rules) > MaxRules {

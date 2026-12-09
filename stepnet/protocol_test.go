@@ -11,7 +11,7 @@ import (
 // Sizes must match the C_ASSERTs in driver/stepnet.c.
 func TestWireSizes(t *testing.T) {
 	for name, got := range map[string]int{"config": sizeConfig, "rule": sizeRule, "name": sizeName, "proxy": sizeProxy, "event": sizeEvent, "stats": sizeStats} {
-		want := map[string]int{"config": 24, "rule": 24, "name": 264, "proxy": 20, "event": 568, "stats": 72}[name]
+		want := map[string]int{"config": 24, "rule": 24, "name": 264, "proxy": 20, "event": 568, "stats": 80}[name]
 		if got != want {
 			t.Errorf("%s: size %d, want %d", name, got, want)
 		}

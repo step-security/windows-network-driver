@@ -64,7 +64,7 @@ C_ASSERT(STEPNET_NAME_ALLOW == SN_ACT_ALLOW && STEPNET_NAME_BLOCK == SN_ACT_BLOC
 C_ASSERT(STEPNET_NAME_FLAG_GLOBAL == SN_NAME_FLAG_GLOBAL);
 C_ASSERT(sizeof(STEPNET_PROXY) == 20);
 C_ASSERT(sizeof(STEPNET_EVENT) == 568);
-C_ASSERT(sizeof(STEPNET_STATS) == 72);
+C_ASSERT(sizeof(STEPNET_STATS) == 80);
 
 #define SN_ALL_FLAGS (STEPNET_FLAG_CHECK_NAMES | STEPNET_FLAG_INSPECT_DNS | STEPNET_FLAG_MATCH_EVENTS_ONLY)
 #define SN_DNS_PEEK 288 /* UDP header + DNS header + longest question */
@@ -118,8 +118,8 @@ typedef struct _SN_FLOW {
 /* The name policy: entries plus a hash index, replaced as a whole. */
 typedef struct _SN_NAMESET {
     STEPNET_NAME *Entries;
-    UINT32 *Bucket;
-    UINT32 *Next;
+    sn_u32 *Bucket;
+    sn_u32 *Next;
     sn_nametab Tab;
 } SN_NAMESET;
 
@@ -1828,8 +1828,8 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             ns->Entries = (STEPNET_NAME *)ExAllocatePoolZero(NonPagedPoolNx, (SIZE_T)n * sizeof(STEPNET_NAME), SN_TAG);
-            ns->Bucket = (UINT32 *)ExAllocatePoolZero(NonPagedPoolNx, (SIZE_T)nb * sizeof(UINT32), SN_TAG);
-            ns->Next = (UINT32 *)ExAllocatePoolZero(NonPagedPoolNx, (SIZE_T)n * sizeof(UINT32), SN_TAG);
+            ns->Bucket = (sn_u32 *)ExAllocatePoolZero(NonPagedPoolNx, (SIZE_T)nb * sizeof(sn_u32), SN_TAG);
+            ns->Next = (sn_u32 *)ExAllocatePoolZero(NonPagedPoolNx, (SIZE_T)n * sizeof(sn_u32), SN_TAG);
             if (!ns->Entries || !ns->Bucket || !ns->Next) {
                 SnFreeNameSet(ns);
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -1886,7 +1886,8 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
         if (outLen < sizeof(STEPNET_STATS)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
-        STEPNET_STATS s = gStats; /* DnsQueries / DnsBlocked included */
+        STEPNET_STATS s = gStats;
+        s.ActiveFlows = (UINT64)(gFlowCount < 0 ? 0 : gFlowCount);
         irql = ExAcquireSpinLockShared(&gPolicyLock);
         s.Mode = gMode;
         ExReleaseSpinLockShared(&gPolicyLock, irql);
