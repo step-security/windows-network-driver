@@ -1,0 +1,85 @@
+name: ci
+
+on:
+  push:
+    branches: [main, int]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parser:
+    name: parser tests (ASan/UBSan + fuzz)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: unit tests
+        run: make -C driver/tests test CC=clang
+      - name: standalone fuzz
+        run: make -C driver/tests fuzz CC=clang ITERS=5000000
+      - name: libFuzzer (60s)
+        run: |
+          make -C driver/tests libfuzzer
+          ./driver/tests/snparse_libfuzzer -max_total_time=60 -max_len=4096
+
+  go:
+    name: go client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - run: GOOS=windows GOARCH=amd64 go vet ./...
+      - run: |
+          test -z "$(gofmt -l .)"
+          GOOS=windows GOARCH=amd64 go build -o stepnetctl-amd64.exe ./cmd/stepnetctl
+          GOOS=windows GOARCH=arm64 go build -o stepnetctl-arm64.exe ./cmd/stepnetctl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stepnetctl
+          path: stepnetctl-*.exe
+
+  driver:
+    name: driver ${{ matrix.platform }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [x64, ARM64]
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+      - name: build
+        run: msbuild driver\stepnet.vcxproj /m /p:Configuration=Release /p:Platform=${{ matrix.platform }} /p:SolutionDir=${{ github.workspace }}\ /p:SignMode=Off
+      - name: test-sign (lab only, not for release)
+        shell: pwsh
+        run: |
+          $out = "build\${{ matrix.platform }}\Release"
+          Get-ChildItem $out
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=StepSecurity Test Driver" -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(30)
+          Export-Certificate -Cert $cert -FilePath "$out\stepnet-test.cer" | Out-Null
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          & $signtool.FullName sign /fd sha256 /sha1 $cert.Thumbprint /s My "$out\stepnet.sys"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item driver\stepnet.inf $out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stepnet-${{ matrix.platform }}-testsigned
+          path: |
+            build/${{ matrix.platform }}/Release/stepnet.sys
+            build/${{ matrix.platform }}/Release/stepnet.pdb
+            build/${{ matrix.platform }}/Release/stepnet.inf
+            build/${{ matrix.platform }}/Release/stepnet-test.cer
