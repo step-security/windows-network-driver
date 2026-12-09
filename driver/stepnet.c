@@ -104,6 +104,10 @@ typedef struct _SN_FLOW {
     UINT64 SkipBytes; /* Content-Length body bytes still to pass before the next request */
     BOOLEAN InChunked; /* passing a chunked body */
     BOOLEAN SawNonConnect; /* proxy: a non-CONNECT request was sent on this connection */
+    /* denylist: once the proxy opens the CONNECT tunnel, read the TLS name inside it
+     * (CONNECT to an IP, or to one name with TLS for another) */
+    BOOLEAN TunnelSni;
+    UINT16 TunnelPort; /* the CONNECT target port, for the name checks inside the tunnel */
     sn_chunk_state Chunk;
     WCHAR Path[STEPNET_PATH_CHARS];
     UINT8 *Buf; /* SN_MAX_INSPECT bytes, allocated on first use, freed when inspection ends */
@@ -908,8 +912,23 @@ static void SnHandleRequest(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STRE
         SnDropConnection(io, out, f);
         return;
     }
+    if (proxy && mode == STEPNET_MODE_DENYLIST && req.kind == SN_HTTP_ABSOLUTE && req.has_header_host &&
+        strcmp(req.header_host, req.host) != 0) {
+        /* GET http://<ip>/ with Host: <denied name>: the origin server serves the Host name */
+        BOOLEAN hostAllowed;
+        UINT32 hostReason = SnTargetReason(req.header_host, tport, mode, &hostAllowed);
+        if (SnShouldDrop(mode, hostAllowed)) {
+            SnNameEvent(f, STEPNET_NAME_HTTP_HOST, req.header_host, tport, STEPNET_VERDICT_BLOCKED, hostReason);
+            SnDropConnection(io, out, f);
+            return;
+        }
+    }
     SnRecordName(f, kind, req.host, tport);
     if (req.kind == SN_HTTP_CONNECT) {
+        if (mode == STEPNET_MODE_DENYLIST) {
+            f->TunnelSni = TRUE;
+            f->TunnelPort = tport;
+        }
         /* keep reading until the proxy answers 2xx (a 407 may be followed by another CONNECT) */
         f->State = SN_ST_WAIT_RESPONSE;
         SnPermitBytes(io, out, req.header_len);
@@ -931,6 +950,7 @@ static void SnHandleTls(SN_FLOW *f, UINT8 *buf, SIZE_T have, FWPS_STREAM_CALLOUT
     UINT32 mode = SnModeNow();
     BOOLEAN enforce = SnEnforcing(f->Kind, mode);
     UINT16 verdict = enforce ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED;
+    UINT16 port = f->TunnelSni ? f->TunnelPort : f->RemotePort; /* inside a tunnel: the CONNECT port */
     sn_result r = sn_parse_tls_sni(buf, have, name, &need);
     if (r == SN_NEED_MORE) {
         if (!SnNeedMore(io, out, have, need)) {
@@ -940,25 +960,29 @@ static void SnHandleTls(SN_FLOW *f, UINT8 *buf, SIZE_T have, FWPS_STREAM_CALLOUT
     }
     if (r == SN_NOT_MATCH || (r == SN_OK && name[0] == 0)) {
         /* not TLS, or TLS without SNI: no name to check */
-        SnNameEvent(f, STEPNET_NAME_TLS_SNI, NULL, f->RemotePort, verdict, STEPNET_REASON_NO_NAME);
+        SnNameEvent(f, STEPNET_NAME_TLS_SNI, NULL, port, verdict, STEPNET_REASON_NO_NAME);
         SnGiveUp(io, out, f, enforce);
         return;
     }
     if (r == SN_MALFORMED) {
-        SnNameEvent(f, STEPNET_NAME_TLS_SNI, NULL, f->RemotePort, verdict, STEPNET_REASON_UNSUPPORTED);
+        SnNameEvent(f, STEPNET_NAME_TLS_SNI, NULL, port, verdict, STEPNET_REASON_UNSUPPORTED);
         SnGiveUp(io, out, f, enforce);
         return;
     }
     BOOLEAN allowed;
-    UINT32 reason = SnTargetReason(name, f->RemotePort, mode, &allowed);
+    UINT32 reason = SnTargetReason(name, port, mode, &allowed);
     BOOLEAN drop = SnShouldDrop(mode, allowed);
-    SnNameEvent(f, STEPNET_NAME_TLS_SNI, name, f->RemotePort, drop ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED,
-                reason);
+    /* inside a tunnel the CONNECT event already named an allowed target: report the TLS
+     * name only when it decides something or differs from it */
+    if (drop || !f->TunnelSni || !f->HasName || strcmp(f->Name, name) != 0) {
+        SnNameEvent(f, STEPNET_NAME_TLS_SNI, name, port, drop ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED,
+                    reason);
+    }
     if (drop) {
         SnDropConnection(io, out, f);
         return;
     }
-    SnRecordName(f, STEPNET_NAME_TLS_SNI, name, f->RemotePort);
+    SnRecordName(f, STEPNET_NAME_TLS_SNI, name, port);
     SnAllowConnection(io, out, f);
 }
 
@@ -1111,6 +1135,13 @@ static void NTAPI SnClassifyStream(const FWPS_INCOMING_VALUES0 *inFixed, const F
                 r = SN_MALFORMED;
             }
             if (r == SN_OK && status >= 200 && status < 300) {
+                if (f->TunnelSni) {
+                    /* tunnel is open: its first client bytes are the TLS ClientHello */
+                    f->Kind = SN_KIND_TLS;
+                    f->State = SN_ST_REQUEST;
+                    SnPermitBytes(io, out, len);
+                    goto done;
+                }
                 SnAllowConnection(io, out, f); /* tunnel is open: the rest is end-to-end */
                 goto done;
             }

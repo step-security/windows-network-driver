@@ -168,7 +168,18 @@ static void test_http(void) {
 
     CHECK(req("GET http://pypi.org/simple/ HTTP/1.1\r\nHost: other.example\r\n\r\n", &r) == SN_OK);
     CHECK(r.kind == SN_HTTP_ABSOLUTE && strcmp(r.host, "pypi.org") == 0 && r.port == 80);
+    CHECK(r.has_header_host && strcmp(r.header_host, "other.example") == 0);
     CHECK(req("GET https://allowed.example/x HTTP/1.1\r\n\r\n", &r) == SN_OK && r.port == 443);
+    CHECK(!r.has_header_host && r.header_host[0] == 0);
+    /* absolute-form to an IP naming another site in Host (denylist checks both) */
+    CHECK(req("GET http://142.250.1.1/ HTTP/1.1\r\nHost: WWW.Google.com:80\r\n\r\n", &r) == SN_OK);
+    CHECK(strcmp(r.host, "142.250.1.1") == 0 && r.has_header_host && strcmp(r.header_host, "www.google.com") == 0);
+    /* an unparseable Host on a proxy request is ignored, not fatal */
+    CHECK(req("GET http://a.example/ HTTP/1.1\r\nHost: bad host\r\n\r\n", &r) == SN_OK && !r.has_header_host);
+    CHECK(req("CONNECT 1.2.3.4:443 HTTP/1.1\r\nHost: denied.example:443\r\n\r\n", &r) == SN_OK);
+    CHECK(r.kind == SN_HTTP_CONNECT && r.has_header_host && strcmp(r.header_host, "denied.example") == 0);
+    /* origin-form keeps using host[], never header_host */
+    CHECK(req("GET / HTTP/1.1\r\nHost: x.example\r\n\r\n", &r) == SN_OK && !r.has_header_host);
     /* review findings: leading empty line, asterisk-form, authority-form without CONNECT */
     CHECK(req("\r\nGET / HTTP/1.1\r\nHost: denied.example\r\n\r\n", &r) == SN_OK);
     CHECK(r.has_host && strcmp(r.host, "denied.example") == 0 && r.header_len == 42);

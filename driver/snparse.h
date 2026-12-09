@@ -64,6 +64,10 @@ typedef struct _sn_http_request {
     sn_u64 content_length;      /* body bytes after the header */
     int chunked;                /* Transfer-Encoding: chunked (body length unknown) */
     int http2_preface;          /* "PRI * HTTP/2.0" connection preface */
+    /* CONNECT / absolute-form: the Host header's name when it parses (a proxy routes by
+     * the request line, but the origin server sees this one) */
+    char header_host[SN_MAX_NAME + 1];
+    int has_header_host;
 } sn_http_request;
 
 /*

@@ -350,6 +350,8 @@ sn_result sn_parse_http_request(const sn_u8 *buf, sn_size len, sn_size max_heade
     req->host[0] = 0;
     req->port = 0;
     req->has_host = 0;
+    req->header_host[0] = 0;
+    req->has_header_host = 0;
     req->header_len = 0;
     req->content_length = 0;
     req->chunked = 0;
@@ -519,6 +521,12 @@ sn_result sn_parse_http_request(const sn_u8 *buf, sn_size len, sn_size max_heade
                     return SN_MALFORMED;
                 }
                 req->has_host = 1;
+            } else {
+                sn_u16 hport = 0;
+                req->has_header_host = sn_parse_authority(buf + v, ve - v, 0, req->header_host, &hport);
+                if (!req->has_header_host) {
+                    req->header_host[0] = 0;
+                }
             }
         } else if (nl == 14 && sn_ieq(buf + p, "content-length", 14)) {
             if (seen_cl || ve == v || ve - v > 18) {
