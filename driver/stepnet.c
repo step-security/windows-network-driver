@@ -1703,12 +1703,9 @@ static NTSTATUS SnReauthorize(void) {
     if (!NT_SUCCESS(st)) {
         return st;
     }
-    /* never matches (remote port 0) and has the lowest weight: it only marks a change */
-    FWPM_FILTER_CONDITION0 never = {0};
-    never.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
-    never.matchType = FWP_MATCH_EQUAL;
-    never.conditionValue.type = FWP_UINT16;
-    never.conditionValue.uint16 = 0;
+    /* Windows re-authorizes only the flows a changed filter can match, so the marker
+     * matches every connection. It is a soft permit with the lowest weight: it never
+     * overrides a block (ours or anyone's) and is gone when the session closes. */
     const GUID *layers[2] = {&FWPM_LAYER_ALE_AUTH_CONNECT_V4, &FWPM_LAYER_ALE_AUTH_CONNECT_V6};
     for (int i = 0; i < 2 && NT_SUCCESS(st); i++) {
         FWPM_FILTER0 f = {0};
@@ -1720,8 +1717,6 @@ static NTSTATUS SnReauthorize(void) {
         f.weight.type = FWP_UINT8;
         f.weight.uint8 = 0;
         f.action.type = FWP_ACTION_PERMIT;
-        f.filterCondition = &never;
-        f.numFilterConditions = 1;
         st = FwpmFilterAdd0(eng, &f, NULL, NULL);
     }
     FwpmEngineClose0(eng);
