@@ -18,7 +18,7 @@ import (
 )
 
 // ProtocolVersion must equal STEPNET_PROTOCOL_VERSION in stepnet_shared.h.
-const ProtocolVersion = 2
+const ProtocolVersion = 4
 
 // DevicePath is the user-mode path of the driver's control device.
 const DevicePath = `\\.\StepNet`
@@ -37,6 +37,18 @@ var (
 	ioctlHeartbeat  = ctlCode(6)
 	ioctlReadEvents = ctlCode(7)
 	ioctlGetStats   = ctlCode(8)
+	ioctlSetRules   = ctlCode(9)
+	ioctlReauth     = ctlCode(10)
+	ioctlApply      = ctlCode(11)
+)
+
+// STEPNET_POLICY.Parts
+const (
+	applyConfig      = 0x1
+	applyRules       = 0x2
+	applyRulesAppend = 0x4
+	applyNames       = 0x8
+	applyProxies     = 0x10
 )
 
 // Mode is the driver's enforcement mode.
@@ -45,12 +57,20 @@ type Mode uint32
 const (
 	ModeObserve   Mode = 0 // report only
 	ModeAllowlist Mode = 1 // block unless allowed (block mode)
-	ModeDenylist  Mode = 2 // allow unless blocked
+	ModeDenylist  Mode = 2 // allow unless a block rule or a NameBlock name matches
 )
 
 // Config flags.
 const (
-	FlagCheckNames uint32 = 0x1 // allowlist: check TLS SNI / HTTP Host on 443/80
+	// FlagCheckNames reads TLS SNI / HTTP Host on 443/80. Allowlist: the name must be
+	// allowed. Denylist: a NameBlock name is dropped, unreadable names pass.
+	FlagCheckNames uint32 = 0x1
+	// FlagInspectDNS (denylist) reads outbound DNS queries on UDP and TCP 53. A
+	// NameBlock name gets an NXDOMAIN answer from the driver (UDP) or a dropped
+	// connection (TCP); other queries go to their server untouched.
+	FlagInspectDNS uint32 = 0x2
+	// FlagMatchEventsOnly reports only blocks and NameBlock / NameAudit matches.
+	FlagMatchEventsOnly uint32 = 0x4
 )
 
 const (
@@ -63,7 +83,7 @@ const (
 	ruleFlagIPOnly = 0x1
 
 	MaxRules   = 16384
-	MaxNames   = 4096
+	MaxNames   = 65536
 	MaxProxies = 16
 	nameLen    = 256
 	pathChars  = 128
@@ -88,6 +108,12 @@ const (
 	ReasonNameAllowed  = 8
 	ReasonCapacity     = 9  // inspection needed but no capacity / memory
 	ReasonNoName       = 10 // inspected flow carried no readable name
+	ReasonNameBlocked  = 11 // denylist: a NameBlock name matched
+	ReasonNameGlobal   = 12 // denylist: a global-blocklist NameBlock name matched
+	ReasonNameAudited  = 13 // denylist: a NameAudit name matched (allowed)
+	// ReasonBatchDropped: an allowed DNS query sent in one batch with a blocked one;
+	// the driver drops the batch as a whole, so this query was dropped too.
+	ReasonBatchDropped = 14
 
 	NameNone          = 0
 	NameTLSSNI        = 1
@@ -95,6 +121,8 @@ const (
 	NameProxyConnect  = 3
 	NameProxyAbsolute = 4
 	NameProxyOpaque   = 5
+	NameDNS           = 6 // DNS query over UDP; TargetPort is the query type
+	NameDNSTCP        = 7 // DNS query over TCP; TargetPort is the query type
 )
 
 // Config is STEPNET_CONFIG.
@@ -135,16 +163,35 @@ type wireRule struct {
 	Addr      [16]byte
 }
 
-// Name is one allowed host name (STEPNET_NAME): "example.com" or "*.example.com".
+// NameAction is what a name entry does (STEPNET_NAME.Action).
+type NameAction uint8
+
+const (
+	NameAllow  NameAction = 0 // allowlist mode: an allowed name
+	NameBlock  NameAction = 1 // denylist mode: blocked
+	NameAudit  NameAction = 2 // denylist mode: allowed and reported
+	NameExempt NameAction = 3 // denylist mode: never blocked (wins over NameBlock)
+)
+
+const nameFlagGlobal = 0x1
+
+// Name is one name entry (STEPNET_NAME): "example.com" or "*.example.com"
+// (subdomains only, never example.com itself). When several entries match,
+// NameExempt wins, then a Global NameBlock, then NameBlock, then NameAudit.
 type Name struct {
-	Name string
-	Port uint16 // 0 = any
+	Name   string
+	Port   uint16 // 0 = any; DNS queries match only Port 0 entries
+	Action NameAction
+	Global bool // from the global blocklist (reported as ReasonNameGlobal)
 }
 
 type wireName struct {
-	Port uint16
-	Len  uint16
-	Name [nameLen]byte
+	Port     uint16
+	Action   uint8
+	Flags    uint8
+	Len      uint16
+	Reserved uint16
+	Name     [nameLen]byte
 }
 
 type wireProxy struct {
@@ -179,8 +226,14 @@ type Stats struct {
 	EventsDropped  uint64
 	LeaseExpiries  uint64
 	FlowsInspected uint64
-	Mode           uint32
-	LeaseExpired   uint32
+	DNSQueries     uint64 // DNS queries read (UDP and TCP)
+	DNSBlocked     uint64 // answered NXDOMAIN / connection dropped
+	ActiveFlows    uint64 // flow contexts allocated now
+	// DNSBatchDropped: allowed DNS queries dropped because a blocked one was sent
+	// in the same batch (see ReasonBatchDropped).
+	DNSBatchDropped uint64
+	Mode            uint32
+	LeaseExpired    uint32
 }
 
 // Event is one decoded STEPNET_EVENT.
@@ -207,7 +260,99 @@ var (
 	sizeProxy  = binary.Size(wireProxy{})
 	sizeEvent  = binary.Size(wireEvent{})
 	sizeStats  = binary.Size(Stats{})
+	sizePolicy = binary.Size(wirePolicy{})
 )
+
+// wirePolicy is STEPNET_POLICY (the header of IOCTL_STEPNET_APPLY_POLICY).
+type wirePolicy struct {
+	Version    uint32
+	Parts      uint32
+	RuleCount  uint32
+	NameCount  uint32
+	ProxyCount uint32
+	Reserved   uint32
+	Config     wireConfig
+}
+
+// RulesChange says what Policy.Rules does to the rules the driver holds.
+type RulesChange int
+
+const (
+	RulesKeep    RulesChange = iota // Rules is ignored; the rules held stay
+	RulesReplace                    // the rules held are replaced by Rules (none: no rules)
+	RulesAppend                     // Rules are added to the rules held
+)
+
+// Policy is one IOCTL_STEPNET_APPLY_POLICY call. Every part it sets takes effect
+// at once, or none does: on any error the policy the driver held stays in force.
+type Policy struct {
+	Config      *Config // nil: keep
+	RulesChange RulesChange
+	Rules       []Rule
+	SetNames    bool // replace the names with Names (none: no names)
+	Names       []Name
+	SetProxies  bool // replace the proxies with Proxies
+	Proxies     []netip.AddrPort
+}
+
+func encodePolicy(p Policy) ([]byte, error) {
+	var h wirePolicy
+	h.Version = ProtocolVersion
+	var body bytes.Buffer
+	if p.Config != nil {
+		b, err := encodeConfig(*p.Config)
+		if err != nil {
+			return nil, err
+		}
+		h.Parts |= applyConfig
+		_ = binary.Read(bytes.NewReader(b), binary.LittleEndian, &h.Config)
+	}
+	switch p.RulesChange {
+	case RulesKeep:
+		if len(p.Rules) != 0 {
+			return nil, fmt.Errorf("stepnet: %d rules with RulesKeep", len(p.Rules))
+		}
+	case RulesReplace, RulesAppend:
+		if len(p.Rules) > MaxRules {
+			return nil, fmt.Errorf("stepnet: %d rules, max %d", len(p.Rules), MaxRules)
+		}
+		b, err := encodeRules(p.Rules)
+		if err != nil {
+			return nil, err
+		}
+		h.Parts |= applyRules
+		if p.RulesChange == RulesAppend {
+			h.Parts = h.Parts&^applyRules | applyRulesAppend
+		}
+		h.RuleCount = uint32(len(p.Rules))
+		body.Write(b)
+	default:
+		return nil, fmt.Errorf("stepnet: unknown RulesChange %d", p.RulesChange)
+	}
+	if p.SetNames {
+		b, err := encodeNames(p.Names)
+		if err != nil {
+			return nil, err
+		}
+		h.Parts |= applyNames
+		h.NameCount = uint32(len(p.Names))
+		body.Write(b)
+	} else if len(p.Names) != 0 {
+		return nil, fmt.Errorf("stepnet: %d names without SetNames", len(p.Names))
+	}
+	if p.SetProxies {
+		b, err := encodeProxies(p.Proxies)
+		if err != nil {
+			return nil, err
+		}
+		h.Parts |= applyProxies
+		h.ProxyCount = uint32(len(p.Proxies))
+		body.Write(b)
+	} else if len(p.Proxies) != 0 {
+		return nil, fmt.Errorf("stepnet: %d proxies without SetProxies", len(p.Proxies))
+	}
+	return append(encode(h), body.Bytes()...), nil
+}
 
 func encode(v any) []byte {
 	var b bytes.Buffer
@@ -275,6 +420,33 @@ func NormalizeName(s string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
 }
 
+// ValidName reports whether a normalized name is accepted by the driver: host
+// characters (a-z 0-9 - _ . :), no empty labels, at most 255 bytes, and "*." only
+// as a prefix. Callers drop other names instead of failing the whole list.
+func ValidName(s string) bool {
+	if s == "" || len(s) >= nameLen {
+		return false
+	}
+	host := strings.TrimPrefix(s, "*.")
+	if host == "" || host[0] == '.' || host[len(host)-1] == '.' || strings.Contains(host, "..") {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateNames reports the first entry SetNames would reject, so a caller can
+// check a whole policy before changing anything in the driver.
+func ValidateNames(names []Name) error {
+	_, err := encodeNames(names)
+	return err
+}
+
 func encodeNames(names []Name) ([]byte, error) {
 	if len(names) > MaxNames {
 		return nil, fmt.Errorf("stepnet: %d names, max %d", len(names), MaxNames)
@@ -282,10 +454,16 @@ func encodeNames(names []Name) ([]byte, error) {
 	out := make([]wireName, 0, len(names))
 	for _, n := range names {
 		s := NormalizeName(n.Name)
-		if s == "" || len(s) >= nameLen {
+		if !ValidName(s) {
 			return nil, fmt.Errorf("stepnet: bad name %q", n.Name)
 		}
-		w := wireName{Port: n.Port, Len: uint16(len(s))}
+		if n.Action > NameExempt {
+			return nil, fmt.Errorf("stepnet: bad action %d for %q", n.Action, n.Name)
+		}
+		w := wireName{Port: n.Port, Action: uint8(n.Action), Len: uint16(len(s))}
+		if n.Global {
+			w.Flags = nameFlagGlobal
+		}
 		copy(w.Name[:], s)
 		out = append(out, w)
 	}
@@ -375,6 +553,9 @@ func (e Event) Process() string {
 	}
 	return p
 }
+
+// IsDNS reports whether the event is a DNS query (TargetPort is then the query type).
+func (e Event) IsDNS() bool { return e.NameKind == NameDNS || e.NameKind == NameDNSTCP }
 
 // ViaProxy reports whether the event is a request read from a proxy connection.
 func (e Event) ViaProxy() bool {

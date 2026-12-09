@@ -52,6 +52,74 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             abort();
         }
     }
+    {
+        sn_u16 qtype;
+        sn_size qend;
+        uint8_t out[600];
+        r = sn_parse_dns_query(buf, size, name, &qtype, &qend);
+        if (r == SN_OK) {
+            if (strlen(name) > 253 || qend > size) {
+                abort();
+            }
+            sn_size rl = sn_build_dns_nxdomain(buf, qend, out, sizeof(out));
+            if (rl != 0 && (rl != qend || rl > sizeof(out))) {
+                abort();
+            }
+        }
+        /* name table over entries carved from the input */
+        sn_name_entry e[4];
+        sn_u32 bucket[16], next[4];
+        sn_u32 n = 0;
+        for (size_t off = 0; off + 6 <= size && n < 4; off += 40) {
+            memset(&e[n], 0, sizeof(e[n]));
+            size_t l = size - off - 6 < 30 ? size - off - 6 : 30;
+            e[n].action = (sn_u8)(buf[off] % 4);
+            e[n].flags = (sn_u8)(buf[off + 1] & 1);
+            e[n].port = (sn_u16)(buf[off + 2] % 3 == 0 ? 0 : 443);
+            memcpy(e[n].name, buf + off + 6, l);
+            e[n].name[l] = 0;
+            e[n].len = (sn_u16)strlen(e[n].name);
+            if (sn_name_entry_valid(&e[n])) {
+                n++;
+            }
+        }
+        sn_nametab t;
+        sn_nametab_build(&t, e, n, bucket, 16, next);
+        sn_name_match m;
+        if (r == SN_OK) {
+            sn_nametab_lookup(&t, name, 0, &m);
+        }
+        for (sn_u32 i = 0; i < n; i++) {
+            sn_nametab_lookup(&t, e[i].name[0] == '*' ? e[i].name + 2 : e[i].name, e[i].port, &m);
+            if (e[i].name[0] != '*' && e[i].action != SN_ACT_ALLOW && !m.found) {
+                abort(); /* every non-wildcard deny entry must find itself */
+            }
+        }
+    }
+    /* IP rules carved from the input: the index must agree with a direct check of
+     * each rule against its own address (that rule, or a block, must match) */
+    if (size >= 24) {
+        sn_rule_entry re[8];
+        sn_rule_group rg[SN_RULE_MAX_GROUPS];
+        sn_u32 rn = 0;
+        for (size_t off = 0; off + 24 <= size && rn < 8; off += 24) {
+            memcpy(&re[rn], buf + off, 24);
+            re[rn].family = buf[off] & 1 ? SN_FAMILY_V6 : SN_FAMILY_V4;
+            if (sn_rule_entry_valid(&re[rn])) {
+                rn++;
+            }
+        }
+        sn_ruletab rt;
+        sn_ruletab_build(&rt, re, rn, rg);
+        for (sn_u32 i = 0; i < rn; i++) {
+            int ipo;
+            sn_u8 v = sn_ruletab_lookup(&rt, re[i].family, re[i].addr, re[i].port ? re[i].port : 1,
+                                        re[i].proto ? re[i].proto : 6, &ipo);
+            if (v == 0 || (re[i].action == SN_RULE_BLOCK && v != SN_RULE_BLOCK)) {
+                abort();
+            }
+        }
+    }
     r = sn_parse_http_request(buf, size, 8192, &req);
     if (r == SN_OK) {
         if (strlen(req.host) > SN_MAX_NAME || req.header_len > size) {

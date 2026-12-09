@@ -121,6 +121,38 @@ func (c *Client) AddRules(rules ...Rule) error {
 	return nil
 }
 
+// SetRules replaces all address rules in one step (no window with a partial list).
+func (c *Client) SetRules(rules ...Rule) error {
+	if len(rules) > MaxRules {
+		return fmt.Errorf("stepnet: %d rules, max %d", len(rules), MaxRules)
+	}
+	b, err := encodeRules(rules)
+	if err != nil {
+		return err
+	}
+	_, err = c.ioctl(ioctlSetRules, b, nil)
+	return err
+}
+
+// Apply sets the parts of the policy p names in one step: they all take effect
+// together, or (on any error) none does and the policy in force stays.
+func (c *Client) Apply(p Policy) error {
+	b, err := encodePolicy(p)
+	if err != nil {
+		return err
+	}
+	_, err = c.ioctl(ioctlApply, b, nil)
+	return err
+}
+
+// Reauthorize applies the current policy to open connections: flows whose name
+// is now denied are aborted, and Windows re-checks every open connection's
+// address. Call it after changing rules or names.
+func (c *Client) Reauthorize() error {
+	_, err := c.ioctl(ioctlReauth, nil, nil)
+	return err
+}
+
 // SetNames replaces the allowed host names.
 func (c *Client) SetNames(names []Name) error {
 	b, err := encodeNames(names)
@@ -160,7 +192,7 @@ func (c *Client) ReadEvents() ([]Event, error) {
 // Stats returns the driver counters.
 func (c *Client) Stats() (Stats, error) {
 	var s Stats
-	b := (*[56]byte)(unsafe.Pointer(&s))[:]
+	b := unsafe.Slice((*byte)(unsafe.Pointer(&s)), unsafe.Sizeof(s))
 	_, err := c.ioctl(ioctlGetStats, nil, b)
 	return s, err
 }

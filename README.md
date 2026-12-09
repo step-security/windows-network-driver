@@ -9,12 +9,29 @@ It is shared by **agent-windows** (Harden-Runner for Windows runners) and the **
 |---|---|---|
 | `ALE_AUTH_CONNECT` | every new outbound TCP connection / first UDP datagram: PID, exe path, remote IP:port | allow / block in the kernel; report a `connect` event |
 | `ALE_FLOW_ESTABLISHED` | the TCP flow handle | attach a small context to flows we must read (explicit proxy; 443/80 when name checks are on) |
-| `STREAM` | the first bytes of those flows | read TLS SNI, HTTP `Host`, proxy `CONNECT host:port` / `GET http://host/`; allow the flow or drop it; report a `name` event |
+| `STREAM` | the first bytes of those flows | read TLS SNI, HTTP `Host`, proxy `CONNECT host:port` / `GET http://host/`, DNS over TCP; allow the flow or drop it; report a `name` event |
+| `DATAGRAM_DATA` | outbound UDP to port 53 (denylist + `FLAG_INSPECT_DNS`) | read the query name; a blocked name is absorbed and answered with an NXDOMAIN injected on the receive path; other queries pass untouched to the server Windows chose |
 
 Policy (mode, address rules, allowed names, proxy endpoints) is pushed by the client over `\\.\StepNet`
 (SYSTEM only). Verdicts never wait for user mode. If the client stops sending heartbeats for the lease
 period, the driver stops enforcing (fails open) and reports it. WFP objects live in a dynamic session owned
 by the driver, so they disappear when the driver unloads.
+
+### Modes
+
+| Mode | Used by | Connections | Names (SNI / Host / proxy target / DNS) |
+|---|---|---|---|
+| observe | agent (audit, idle) | allowed, reported | read and reported |
+| allowlist | agent (block) | blocked unless an allow rule matches | must match an `allow` name; unreadable = blocked |
+| denylist | agent (deny list), on-device firewall | allowed unless a block rule matches | blocked if a `block` name matches (`exempt` wins, then global `block`, then `block`, then `audit`); unreadable = allowed |
+
+Name entries are `example.com` (exact) or `*.example.com` (subdomains only, never `example.com` itself),
+kept in a hash table (up to 65,536 entries; replaced atomically). DNS queries match only port-0 entries.
+`IOCTL_STEPNET_REAUTHORIZE` applies a new policy to open connections: flows whose name is now denied are
+aborted, and a filter change makes Windows re-authorize every open connection's address.
+
+The NXDOMAIN answer has no SOA record, so nothing is negative-cached from it (same as the firewall's old
+proxy); clients still flush the Windows DNS cache after a policy change.
 
 ### Block-mode rules (decided 2026-12-08 after industry research + Astra review)
 
@@ -35,7 +52,7 @@ sent with `IPOnly`.
 
 ```
 driver/stepnet.c          the driver (WDM, WFP callouts, IOCTLs, event ring, lease)
-driver/snparse.c/.h       bounded TLS/HTTP parsers (also compiled in user mode for tests/fuzzing)
+driver/snparse.c/.h       bounded TLS/HTTP/DNS parsers, NXDOMAIN builder, name hash table (also compiled in user mode for tests/fuzzing)
 driver/stepnet_shared.h   IOCTL + struct contract with user mode
 driver/stepnet.inf        INF for signing submission / manual install
 driver/tests/             parser unit tests and fuzz harness (make test / make fuzz)
@@ -50,6 +67,19 @@ cmd/stepnetctl/           lab tool: load the driver, push a policy, print events
 * Driver: CI (`windows-2022`, WDK 10.0.26100) runs
   `msbuild driver\stepnet.vcxproj /p:Configuration=Release /p:Platform=x64` and test-signs the result.
 
+## Branches
+
+Same flow as agent-windows and ondevice-firewall-windows: feature branch -> PR to `int` -> PR from
+`int` to `main` (the `Branch flow` check fails any other PR to `main`).
+
+* `int`: what the agent's and the firewall's int builds use. They pin the Go module to an `int`
+  commit (`go get github.com/step-security/windows-network-driver@<int commit>`) and take
+  `stepnet.sys` from the CI run of that commit.
+* `main`: what their production releases use, the same way, from a `main` commit.
+
+Change the protocol (`stepnet_shared.h`) only together with its Go mirror, and bump
+`STEPNET_PROTOCOL_VERSION`: a client refuses a driver with another version.
+
 ## Lab use (test-signed build)
 
 Test-signed drivers load only with test signing on (needs Secure Boot off and a reboot):
@@ -60,6 +90,8 @@ certutil -addstore Root stepnet-test.cer
 certutil -addstore TrustedPublisher stepnet-test.cer
 stepnetctl load C:\stepnet\stepnet.sys
 stepnetctl watch -mode allowlist -check-names -allow 10.0.0.0/8 -allow 127.0.0.0/8 -name github.com -name *.github.com
+stepnetctl watch -mode denylist -inspect-dns -check-names -block-name *.example.org -exempt-name ok.example.org
+stepnetctl policy -block-name *.example.org -block-name example.net    # from another shell: replace + re-check
 ```
 
 ## Production signing
