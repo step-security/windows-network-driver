@@ -117,6 +117,13 @@ typedef struct _SN_FLOW {
     UINT16 NamePort;
     UINT16 NameKind;
     char Name[SN_MAX_NAME + 1];
+    /* a second name the same connection carries (the TLS name inside a CONNECT
+     * tunnel, a Host header that differs from an absolute-form target): both are
+     * re-checked, so blocking either one later closes the connection */
+    BOOLEAN HasName2;
+    UINT16 Name2Port;
+    UINT16 Name2Kind;
+    char Name2[SN_MAX_NAME + 1];
 } SN_FLOW;
 
 /* The name policy: entries plus a hash index, replaced as a whole. */
@@ -141,6 +148,9 @@ static volatile LONG gUnloading;
 
 /* policy (EX_SPIN_LOCK: shared in classify, exclusive in IOCTLs) */
 static EX_SPIN_LOCK gPolicyLock;
+/* bumped (under gPolicyLock, exclusive) on every policy change: a name checked
+ * against an older policy is checked again when it is recorded (SnRecordName) */
+static volatile LONG gPolicyGen;
 static UINT32 gMode = STEPNET_MODE_OBSERVE;
 static UINT32 gFlags;
 static UINT32 gLeaseMs;
@@ -403,15 +413,49 @@ static void SnNameEvent(const SN_FLOW *f, UINT16 kind, const char *name, UINT16 
 
 static void SnFlowRef(SN_FLOW *f) { InterlockedIncrement(&f->Ref); }
 
-/* Remembers the name a flow was allowed for, so a later policy change can revoke it. */
-static void SnRecordName(SN_FLOW *f, UINT16 kind, const char *name, UINT16 port) {
+static LONG SnPolicyGen(void) { return InterlockedCompareExchange(&gPolicyGen, 0, 0); }
+
+static UINT32 SnTargetReason(const char *host, UINT16 port, UINT32 mode, BOOLEAN *allowed);
+static UINT32 SnModeNow(void);
+static BOOLEAN SnShouldDrop(UINT32 mode, BOOLEAN allowed);
+
+/*
+ * Remembers a name a flow was allowed for, so a later policy change can revoke it
+ * (second: the flow's second name slot). gen is SnPolicyGen() read before the name
+ * was checked: if the policy changed since, SnReauthorize may already have scanned
+ * this flow without the name, so it is checked again here, under gFlowLock (the
+ * same lock order as SnReauthorize: flow lock, then policy lock). Returns FALSE if
+ * the name is now denied (*reason says why); the caller drops the connection.
+ */
+static BOOLEAN SnRecordName(SN_FLOW *f, BOOLEAN second, UINT16 kind, const char *name, UINT16 port, LONG gen,
+                            UINT32 *reason) {
+    BOOLEAN ok = TRUE;
+    *reason = STEPNET_REASON_NONE;
     KLOCK_QUEUE_HANDLE lh;
     KeAcquireInStackQueuedSpinLock(&gFlowLock, &lh);
-    RtlStringCchCopyA(f->Name, sizeof(f->Name), name);
-    f->NamePort = port;
-    f->NameKind = kind;
-    f->HasName = TRUE;
+    if (second) {
+        RtlStringCchCopyA(f->Name2, sizeof(f->Name2), name);
+        f->Name2Port = port;
+        f->Name2Kind = kind;
+        f->HasName2 = TRUE;
+    } else {
+        RtlStringCchCopyA(f->Name, sizeof(f->Name), name);
+        f->NamePort = port;
+        f->NameKind = kind;
+        f->HasName = TRUE;
+    }
+    if (SnPolicyGen() != gen) {
+        UINT32 mode = SnModeNow();
+        BOOLEAN allowed;
+        UINT32 r = SnTargetReason(name, port, mode, &allowed);
+        if (SnShouldDrop(mode, allowed)) {
+            f->Revoked = TRUE;
+            ok = FALSE;
+            *reason = r;
+        }
+    }
     KeReleaseInStackQueuedSpinLock(&lh);
+    return ok;
 }
 
 static void SnFlowDeref(SN_FLOW *f) {
@@ -905,6 +949,7 @@ static void SnHandleRequest(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STRE
         return;
     }
     BOOLEAN allowed;
+    LONG gen = SnPolicyGen();
     UINT32 reason = SnTargetReason(req.host, tport, mode, &allowed);
     BOOLEAN drop = SnShouldDrop(mode, allowed);
     SnNameEvent(f, kind, req.host, tport, drop ? STEPNET_VERDICT_BLOCKED : STEPNET_VERDICT_ALLOWED, reason);
@@ -922,8 +967,21 @@ static void SnHandleRequest(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STRE
             SnDropConnection(io, out, f);
             return;
         }
+        if (hostReason != STEPNET_REASON_NONE) {
+            /* an audited (or otherwise matched) Host: report it, or match-only event mode hides it */
+            SnNameEvent(f, STEPNET_NAME_HTTP_HOST, req.header_host, tport, STEPNET_VERDICT_ALLOWED, hostReason);
+        }
     }
-    SnRecordName(f, kind, req.host, tport);
+    UINT32 late;
+    if (!SnRecordName(f, FALSE, kind, req.host, tport, gen, &late) ||
+        (proxy && mode == STEPNET_MODE_DENYLIST && req.kind == SN_HTTP_ABSOLUTE && req.has_header_host &&
+         strcmp(req.header_host, req.host) != 0 &&
+         !SnRecordName(f, TRUE, STEPNET_NAME_HTTP_HOST, req.header_host, tport, gen, &late))) {
+        /* the policy changed while we checked, and now denies it */
+        SnNameEvent(f, kind, req.host, tport, STEPNET_VERDICT_BLOCKED, late);
+        SnDropConnection(io, out, f);
+        return;
+    }
     if (req.kind == SN_HTTP_CONNECT) {
         if (mode == STEPNET_MODE_DENYLIST) {
             f->TunnelSni = TRUE;
@@ -970,6 +1028,7 @@ static void SnHandleTls(SN_FLOW *f, UINT8 *buf, SIZE_T have, FWPS_STREAM_CALLOUT
         return;
     }
     BOOLEAN allowed;
+    LONG gen = SnPolicyGen();
     UINT32 reason = SnTargetReason(name, port, mode, &allowed);
     BOOLEAN drop = SnShouldDrop(mode, allowed);
     /* inside a tunnel the CONNECT event already named an allowed target: report the TLS
@@ -982,7 +1041,13 @@ static void SnHandleTls(SN_FLOW *f, UINT8 *buf, SIZE_T have, FWPS_STREAM_CALLOUT
         SnDropConnection(io, out, f);
         return;
     }
-    SnRecordName(f, STEPNET_NAME_TLS_SNI, name, port);
+    /* inside a tunnel the CONNECT target stays recorded; the TLS name is the second name */
+    UINT32 late;
+    if (!SnRecordName(f, f->TunnelSni && f->HasName, STEPNET_NAME_TLS_SNI, name, port, gen, &late)) {
+        SnNameEvent(f, STEPNET_NAME_TLS_SNI, name, port, STEPNET_VERDICT_BLOCKED, late);
+        SnDropConnection(io, out, f);
+        return;
+    }
     SnAllowConnection(io, out, f);
 }
 
@@ -1004,18 +1069,25 @@ static void SnHandleDnsTcp(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STREA
         return;
     }
     SIZE_T want = have < 2 ? 2 : 2 + (SIZE_T)SnBe16(buf);
-    if (have < want) {
-        if (!SnNeedMore(io, out, have, want)) {
+    /* The header and question come first: a message longer than we read is
+     * judged on its first SN_MAX_INSPECT bytes and the rest is passed unread. */
+    SIZE_T need = want <= SN_MAX_INSPECT ? want : SN_MAX_INSPECT;
+    if (have < need) {
+        if (!SnNeedMore(io, out, have, need)) {
             return;
         }
-        SnAllowConnection(io, out, f); /* larger than we read, or the flow is ending */
+        SnAllowConnection(io, out, f); /* the flow is ending */
         return;
     }
     char name[SN_MAX_NAME + 1];
     sn_u16 qtype;
     sn_size qend;
-    if (sn_parse_dns_query(buf + 2, want - 2, name, &qtype, &qend) != SN_OK) {
-        SnAllowConnection(io, out, f); /* not a plain query (zone transfer, garbage): not ours */
+    if (sn_parse_dns_query(buf + 2, need - 2, name, &qtype, &qend) != SN_OK) {
+        /* Not a plain query (zone transfer, update, garbage): pass this one
+         * message only. Stepping aside for the whole connection would let a
+         * client switch off inspection with one odd message. */
+        SnPermitBytes(io, out, need);
+        f->SkipBytes = want - need;
         return;
     }
     InterlockedIncrement64((LONG64 *)&gStats.DnsQueries);
@@ -1028,7 +1100,8 @@ static void SnHandleDnsTcp(SN_FLOW *f, const UINT8 *buf, SIZE_T have, FWPS_STREA
         SnDropConnection(io, out, f);
         return;
     }
-    SnPermitBytes(io, out, want); /* the next message comes in the next classify */
+    SnPermitBytes(io, out, need); /* the next message comes in the next classify */
+    f->SkipBytes = want - need;   /* the unread tail of a long message */
 }
 
 /* Passes request body bytes (Content-Length or chunked). Returns TRUE if it set the output. */
@@ -1438,7 +1511,22 @@ static void NTAPI SnClassifyDatagram(const FWPS_INCOMING_VALUES0 *inFixed, const
         char name[SN_MAX_NAME + 1];
         sn_u16 qtype;
         sn_size qend;
-        if (sn_parse_dns_query(p + off, peek - off, name, &qtype, &qend) != SN_OK) {
+        sn_result r = sn_parse_dns_query(p + off, peek - off, name, &qtype, &qend);
+        UINT8 *full = NULL;
+        if (r != SN_OK && len > peek) {
+            /* A compression pointer past the bytes we peeked (a crafted question; real
+             * clients do not compress it): read the whole datagram and parse again. */
+            full = (UINT8 *)ExAllocatePoolZero(NonPagedPoolNx, len, SN_TAG);
+            const UINT8 *whole = full ? (const UINT8 *)NdisGetDataBuffer(nb, len, full, 1, 0) : NULL;
+            if (whole != NULL) {
+                p = whole;
+                r = sn_parse_dns_query(p + off, len - off, name, &qtype, &qend);
+            }
+        }
+        if (r != SN_OK) {
+            if (full) {
+                ExFreePoolWithTag(full, SN_TAG);
+            }
             continue;
         }
         InterlockedIncrement64((LONG64 *)&gStats.DnsQueries);
@@ -1454,6 +1542,9 @@ static void NTAPI SnClassifyDatagram(const FWPS_INCOMING_VALUES0 *inFixed, const
             }
         }
         SnDnsEvent(&g, name, qtype, block, reason);
+        if (full) {
+            ExFreePoolWithTag(full, SN_TAG);
+        }
     }
     if (absorb) {
         out->actionType = FWP_ACTION_BLOCK;
@@ -1703,29 +1794,43 @@ static NTSTATUS SnReauthorize(void) {
         for (;;) {
             SN_FLOW *flows[64];
             UINT32 reasons[64];
+            BOOLEAN second[64];
             int n = 0;
             KLOCK_QUEUE_HANDLE lh;
             KeAcquireInStackQueuedSpinLock(&gFlowLock, &lh);
             for (PLIST_ENTRY e = gFlows.Flink; e != &gFlows && n < 64; e = e->Flink) {
                 SN_FLOW *f = CONTAINING_RECORD(e, SN_FLOW, Link);
-                if (f->Removing || f->Revoked || !f->HasName) {
+                if (f->Removing || f->Revoked || (!f->HasName && !f->HasName2)) {
                     continue;
                 }
-                BOOLEAN allowed;
-                UINT32 reason = SnTargetReason(f->Name, f->NamePort, mode, &allowed);
+                BOOLEAN allowed = TRUE;
+                BOOLEAN two = FALSE;
+                UINT32 reason = STEPNET_REASON_NONE;
+                if (f->HasName) {
+                    reason = SnTargetReason(f->Name, f->NamePort, mode, &allowed);
+                }
+                if (allowed && f->HasName2) {
+                    reason = SnTargetReason(f->Name2, f->Name2Port, mode, &allowed);
+                    two = !allowed;
+                }
                 if (allowed) {
                     continue;
                 }
                 f->Revoked = TRUE;
                 SnFlowRef(f);
                 reasons[n] = reason;
+                second[n] = two;
                 flows[n++] = f;
             }
             KeReleaseInStackQueuedSpinLock(&lh);
             for (int i = 0; i < n; i++) {
-                FwpsFlowAbort0(flows[i]->FlowId);
-                SnNameEvent(flows[i], flows[i]->NameKind, flows[i]->Name, flows[i]->NamePort, STEPNET_VERDICT_BLOCKED,
-                            reasons[i]);
+                SN_FLOW *g = flows[i];
+                FwpsFlowAbort0(g->FlowId);
+                if (second[i]) {
+                    SnNameEvent(g, g->Name2Kind, g->Name2, g->Name2Port, STEPNET_VERDICT_BLOCKED, reasons[i]);
+                } else {
+                    SnNameEvent(g, g->NameKind, g->Name, g->NamePort, STEPNET_VERDICT_BLOCKED, reasons[i]);
+                }
                 SnFlowDeref(flows[i]);
             }
             if (n < 64) {
@@ -1744,18 +1849,30 @@ static NTSTATUS SnReauthorize(void) {
         return st;
     }
     /* Windows re-authorizes only the flows a changed filter can match, so the marker
-     * matches every connection. It is a soft permit with the lowest weight: it never
-     * overrides a block (ours or anyone's) and is gone when the session closes. */
+     * matches every connection. It sits alone in a sublayer of this session: inside
+     * a sublayer the first permit or block wins, so a permit in a shared sublayer
+     * (e.g. FWPM_SUBLAYER_UNIVERSAL) could hide another product's lower-weight block.
+     * Alone in its own sublayer it is only a soft permit, which any block in any
+     * other sublayer overrides. Sublayer and filter go when the session closes.
+     * (Not SN_SUBLAYER: objects of the driver's dynamic session cannot be used from
+     * another session, FWP_E_WRONG_SESSION.) */
+    FWPM_SUBLAYER0 sl = {0};
+    st = ExUuidCreate(&sl.subLayerKey);
+    if (st == RPC_NT_UUID_LOCAL_ONLY) {
+        st = STATUS_SUCCESS; /* unique on this machine, which is all we need */
+    }
+    if (NT_SUCCESS(st)) {
+        sl.displayData.name = L"StepSecurity policy change";
+        sl.weight = 0;
+        st = FwpmSubLayerAdd0(eng, &sl, NULL);
+    }
     const GUID *layers[2] = {&FWPM_LAYER_ALE_AUTH_CONNECT_V4, &FWPM_LAYER_ALE_AUTH_CONNECT_V6};
     for (int i = 0; i < 2 && NT_SUCCESS(st); i++) {
         FWPM_FILTER0 f = {0};
         f.displayData.name = L"StepSecurity policy change";
         f.layerKey = *layers[i];
-        /* not SN_SUBLAYER: objects of the driver's dynamic session cannot be used from
-         * another session (FWP_E_WRONG_SESSION). The universal sublayer has no owner. */
-        f.subLayerKey = FWPM_SUBLAYER_UNIVERSAL;
-        f.weight.type = FWP_UINT8;
-        f.weight.uint8 = 0;
+        f.subLayerKey = sl.subLayerKey;
+        f.weight.type = FWP_EMPTY; /* the only filter in its sublayer */
         f.action.type = FWP_ACTION_PERMIT;
         st = FwpmFilterAdd0(eng, &f, NULL, NULL);
     }
@@ -1794,6 +1911,7 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
         gLeaseMs = c.LeaseMs;
         gAgentPid = c.AgentPid;
         InterlockedExchange64(&gLastHeartbeat, (LONG64)KeQueryInterruptTime());
+        InterlockedIncrement(&gPolicyGen);
         ExReleaseSpinLockExclusive(&gPolicyLock, irql);
         return STATUS_SUCCESS;
     }
@@ -1806,6 +1924,7 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
         SN_NAMESET *old = gNameSet;
         gNameSet = NULL;
         gProxyCount = 0;
+        InterlockedIncrement(&gPolicyGen);
         ExReleaseSpinLockExclusive(&gPolicyLock, irql);
         SnFreeNameSet(old); /* no classify can hold it: they read it under the shared lock */
         return STATUS_SUCCESS;
@@ -1841,6 +1960,7 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
             }
             gRuleCount = base + n;
         }
+        InterlockedIncrement(&gPolicyGen);
         ExReleaseSpinLockExclusive(&gPolicyLock, irql);
         return st;
     }
@@ -1877,6 +1997,7 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
         irql = ExAcquireSpinLockExclusive(&gPolicyLock);
         SN_NAMESET *old = gNameSet;
         gNameSet = ns;
+        InterlockedIncrement(&gPolicyGen);
         ExReleaseSpinLockExclusive(&gPolicyLock, irql);
         SnFreeNameSet(old);
         return STATUS_SUCCESS;
@@ -1892,6 +2013,7 @@ static NTSTATUS SnIoctl(ULONG code, PVOID buf, ULONG inLen, ULONG outLen, ULONG_
             RtlCopyMemory(gProxies, buf, n * sizeof(STEPNET_PROXY));
         }
         gProxyCount = n;
+        InterlockedIncrement(&gPolicyGen);
         ExReleaseSpinLockExclusive(&gPolicyLock, irql);
         return STATUS_SUCCESS;
     }

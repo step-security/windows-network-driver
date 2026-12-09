@@ -242,6 +242,11 @@ func policy(args []string) {
 	add(globalNames, stepnet.NameBlock, true)
 	add(auditNames, stepnet.NameAudit, false)
 	add(exemptNames, stepnet.NameExempt, false)
+	// validate everything before the first change: a bad name must not leave
+	// the rules replaced and the names unchanged
+	if err := stepnet.ValidateNames(ns); err != nil {
+		die(err)
+	}
 	c, err := stepnet.Open()
 	if err != nil {
 		die(err)

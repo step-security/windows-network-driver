@@ -38,7 +38,10 @@ func Load(sysPath string) error {
 			s.Close()
 			return fmt.Errorf("stepnet: query service config: %w", err)
 		}
-		if cfg.BinaryPathName != image {
+		// Windows paths are case-insensitive: a different casing of the same
+		// file must not restart the driver (that drops its policy). A quoted
+		// old entry still differs and is rewritten.
+		if !strings.EqualFold(cfg.BinaryPathName, image) {
 			// A running driver keeps its old image until restarted: stop it first.
 			if err := stopAndWait(s); err != nil {
 				s.Close()

@@ -332,6 +332,13 @@ func ValidName(s string) bool {
 	return true
 }
 
+// ValidateNames reports the first entry SetNames would reject, so a caller can
+// check a whole policy before changing anything in the driver.
+func ValidateNames(names []Name) error {
+	_, err := encodeNames(names)
+	return err
+}
+
 func encodeNames(names []Name) ([]byte, error) {
 	if len(names) > MaxNames {
 		return nil, fmt.Errorf("stepnet: %d names, max %d", len(names), MaxNames)
