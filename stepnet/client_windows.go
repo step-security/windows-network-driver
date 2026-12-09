@@ -181,7 +181,7 @@ func (c *Client) ReadEvents() ([]Event, error) {
 // Stats returns the driver counters.
 func (c *Client) Stats() (Stats, error) {
 	var s Stats
-	b := (*[56]byte)(unsafe.Pointer(&s))[:]
+	b := unsafe.Slice((*byte)(unsafe.Pointer(&s)), unsafe.Sizeof(s))
 	_, err := c.ioctl(ioctlGetStats, nil, b)
 	return s, err
 }

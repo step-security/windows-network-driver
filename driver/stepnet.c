@@ -1694,8 +1694,8 @@ static NTSTATUS SnReauthorize(void) {
         }
     }
     /* A short-lived dynamic session of our own (the IOCTL runs in the caller's
-     * process; gEngine belongs to DriverEntry's). Closing it deletes the filters,
-     * which is the second change. */
+     * process; gEngine belongs to DriverEntry's). Closing it deletes the filter,
+     * which is a second change. */
     HANDLE eng = NULL;
     FWPM_SESSION0 ses = {0};
     ses.flags = FWPM_SESSION_FLAG_DYNAMIC;
@@ -1714,7 +1714,9 @@ static NTSTATUS SnReauthorize(void) {
         FWPM_FILTER0 f = {0};
         f.displayData.name = L"StepSecurity policy change";
         f.layerKey = *layers[i];
-        f.subLayerKey = SN_SUBLAYER;
+        /* not SN_SUBLAYER: objects of the driver's dynamic session cannot be used from
+         * another session (FWP_E_WRONG_SESSION). The universal sublayer has no owner. */
+        f.subLayerKey = FWPM_SUBLAYER_UNIVERSAL;
         f.weight.type = FWP_UINT8;
         f.weight.uint8 = 0;
         f.action.type = FWP_ACTION_PERMIT;
